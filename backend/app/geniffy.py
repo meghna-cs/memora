@@ -5,6 +5,8 @@ from time import monotonic
 import httpx
 from fastapi import HTTPException
 
+from .read_cache import ReadCache
+
 
 ORIGIN = "https://api.geniffy.com"
 SECRET = re.compile(r"gnf_live_[A-Za-z0-9_-]+", re.IGNORECASE)
@@ -42,6 +44,21 @@ class Geniffy:
         self.scope_until = 0.0
         self.scope_lock = Lock()
         self.submission_lock = Lock()
+        self.reads = ReadCache()
+
+    def read(self, path, *, params=None, ttl=15):
+        query = tuple(sorted(httpx.QueryParams(params).multi_items()))
+        return self.reads.get((path, query), ttl, lambda: self.request("GET", path, params=params))
+
+    def invalidate_memory(self, source_id=None, *, redact_sources=False):
+        def affected(key):
+            path, _ = key
+            return (path in {"/v1/sources", "source-category-counts"}
+                    or path == "/v1/memories" or path.startswith("/v1/memories/")
+                    or redact_sources and path.startswith("/v1/sources/")
+                    or source_id is not None and path in {f"/v1/sources/{source_id}", f"/v1/sources/{source_id}/text"})
+
+        self.reads.invalidate(affected)
 
     def verify(self, *, refresh=False):
         if monotonic() < self.scope_until and not refresh:
@@ -74,6 +91,9 @@ class Geniffy:
                 429: "Geniffy rate limited the request. Retry shortly.",
             }
             status = response.status_code
+            if status in {401, 403}:
+                self.scope_until = 0.0
+                self.reads.invalidate(lambda _: True)
             code = status if status in messages else 502
             trace = response.headers.get("X-Request-ID", "")
             suffix = f" Request ID {trace}." if re.fullmatch(r"[a-zA-Z0-9_-]{1,100}", trace) and not SECRET.search(trace) else ""

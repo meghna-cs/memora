@@ -148,11 +148,30 @@ def test_forget_then_delete_redacted_source_is_idempotent(api):
     client, _ = api
     created = client.post(f"{BASE}/memories", json=MEMORY).json()
     source = f"{BASE}/memories/{created['id']}"
+    assert client.get(source).json()["summary"] == MEMORY["summary"]
     assert client.delete(f"{BASE}/facts/43").status_code == 204
     assert client.get(source).json()["source_text_unavailable"]
     assert client.get(f"{BASE}/memories").json()["items"][0]["source_text_unavailable"]
     assert client.delete(source).status_code == 204
     assert client.delete(source).status_code == 204
+
+
+def test_summary_hydration_and_analytics(api):
+    client, requests = api
+    created = client.post(f"{BASE}/memories", json=MEMORY).json()
+    requests.clear()
+    assert client.get(f"{BASE}/memories?view=summary").json()["items"][0]["title"] == MEMORY["title"]
+    assert all(not request.url.path.endswith("/text") for request in requests)
+    assert client.get(f"{BASE}/memories").json()["items"][0]["summary"] == MEMORY["summary"]
+    assert client.get(f"{BASE}/memories?category=VERIFIED_FIX").json()["total"] == 1
+    assert client.get(f"{BASE}/memories/{created['id']}").json()["evidence"] == MEMORY["evidence"]
+    assert sum(request.url.path.endswith("/text") for request in requests) == 1
+    requests.clear()
+    assert client.get(f"{BASE}/analytics").json()["categories"]["VERIFIED_FIX"] == 1
+    assert client.get(f"{BASE}/analytics").json()["categories"]["VERIFIED_FIX"] == 1
+    assert [request.url.path for request in requests] == ["/v1/sources"]
+    assert client.delete(f"{BASE}/memories/{created['id']}").status_code == 204
+    assert client.get(f"{BASE}/analytics").json()["categories"]["VERIFIED_FIX"] == 0
 
 
 @pytest.mark.parametrize(("kind", "fields"), [

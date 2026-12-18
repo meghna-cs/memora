@@ -46,13 +46,12 @@ function Workflow({ base, kind }: { base: string; kind: Kind }) {
   const { title, description } = studio[kind];
   const fields: Field[] = studio[kind].fields;
   const [editing, setEditing] = useState(false);
-  const [revision, setRevision] = useState(0);
   const [cursor, setCursor] = useState(0);
   const [recall, setRecall] = useState<NativeResult>();
   const save = useAction();
   const search = useAction();
   const path = `${base}/workflows/${kind}`;
-  const entries = useApi<Records>(`${path}?cursor=${cursor}`, revision);
+  const entries = useApi<Records>(`${path}?cursor=${cursor}`);
   return <>
     <Heading title={title} subtitle={description} action={<button className="button primary" onClick={() => setEditing(true)}>Create record</button>} />
     {kind === 'repo' && <p className="muted">Runbooks link to evidence supplied by contributors. Repository contents and history are not ingested.</p>}
@@ -76,7 +75,7 @@ function Workflow({ base, kind }: { base: string; kind: Kind }) {
         const data = values(event);
         const payload: Record<string, string | string[]> = { ...data, workflow: kind, related_memories: lines(data.related_memories) };
         for (const field of fields) if (field.lines) payload[field.key] = lines(data[field.key]);
-        void save.run(async () => { await send(`${base}/workflows`, 'POST', payload); setEditing(false); setRevision((n) => n + 1); },
+        void save.run(async () => { await send(`${base}/workflows`, 'POST', payload); setEditing(false); },
           'Source saved to Geniffy. Learning status appears in the evidence ledger.');
       }}>
         <label>Title<input name="title" required maxLength={200} /></label>

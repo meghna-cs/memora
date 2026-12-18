@@ -132,7 +132,7 @@ def create_app(settings=None, *, transport=None):
             identity = client.verify(refresh=True)
             client.request("GET", "/v1/sources", params={"limit": 1})
         except HTTPException as error:
-            return {**data, "message": error.detail}
+            return {**data, "message": error.detail, "auth_failed": error.status_code in {401, 403}}
         expiry = identity.get("expires_at")
         if isinstance(expiry, str):
             try:
@@ -178,8 +178,9 @@ def create_app(settings=None, *, transport=None):
         project: Project = Depends(connected_project), category: Category | None = None,
         agent: str | None = Query(default=None, max_length=200),
         limit: int = Query(default=20, ge=1, le=30), cursor: int = Query(default=0, ge=0),
+        view: Literal["full", "summary"] = "full",
     ):
-        return memory.list_records(client, project, kind=category, agent=agent, limit=limit, cursor=cursor)
+        return memory.list_records(client, project, summary=view == "summary", kind=category, agent=agent, limit=limit, cursor=cursor)
 
     @app.post("/api/projects/{project_id}/memories", status_code=201)
     def submit_record(data: MemoryInput, response: Response, project: Project = Depends(connected_project)):
@@ -209,7 +210,7 @@ def create_app(settings=None, *, transport=None):
 
     @app.patch("/api/projects/{project_id}/handoffs/{memory_id}")
     def update_handoff(memory_id: RecordId, data: HandoffInput, project: Project = Depends(connected_project)):
-        previous = memory.detail(client, project, memory_id)
+        previous = memory.detail(client, project, memory_id, fresh=True)
         if previous.get("type") != Category.HANDOFF:
             raise HTTPException(404, "No handoff exists with that identifier.")
         if previous.get("source_text_unavailable"):
@@ -268,17 +269,19 @@ def create_app(settings=None, *, transport=None):
 
     @app.get("/api/projects/{project_id}/facts")
     def facts(project: Project = Depends(connected_project), cursor: int = Query(default=0, ge=0)):
-        return client.request("GET", "/v1/memories", params={"limit": 20, "cursor": cursor})
+        return client.read("/v1/memories", params={"limit": 20, "cursor": cursor})
 
     @app.get("/api/projects/{project_id}/facts/{fact_id}")
     def fact(fact_id: FactId, project: Project = Depends(connected_project)):
-        return client.request("GET", f"/v1/memories/{fact_id}")
+        return client.read(f"/v1/memories/{fact_id}")
 
     @app.patch("/api/projects/{project_id}/facts/{fact_id}")
     def correct(fact_id: FactId, data: Correction, project: Project = Depends(connected_project)):
         if SECRET.search(data.text):
             raise HTTPException(422, "Remove credentials from the correction.")
-        return client.request("PATCH", f"/v1/memories/{fact_id}", body={"text": data.text})
+        result = client.request("PATCH", f"/v1/memories/{fact_id}", body={"text": data.text})
+        client.invalidate_memory(redact_sources=True)
+        return result
 
     @app.delete("/api/projects/{project_id}/facts/{fact_id}", status_code=204)
     def forget(fact_id: FactId, project: Project = Depends(connected_project)):
@@ -287,18 +290,19 @@ def create_app(settings=None, *, transport=None):
         except HTTPException as exc:
             if exc.status_code != 404:
                 raise
+        client.invalidate_memory(redact_sources=True)
 
     @app.get("/api/projects/{project_id}/review")
     def review(project: Project = Depends(connected_project)):
-        return client.request("GET", "/v1/review")
+        return client.read("/v1/review", ttl=0)
 
     @app.get("/api/projects/{project_id}/review/decided")
     def reviewed_findings(project: Project = Depends(connected_project)):
-        return client.request("GET", "/v1/findings", params={"status": "decided", "limit": 40})
+        return client.read("/v1/findings", params={"status": "decided", "limit": 40}, ttl=0)
 
     @app.get("/api/projects/{project_id}/activity")
     def activity(project: Project = Depends(connected_project)):
-        return client.request("GET", "/v1/sessions", params={"limit": 10})
+        return client.read("/v1/sessions", params={"limit": 10}, ttl=20)
 
     @app.get("/api/projects/{project_id}/retrievals")
     def retrievals(project: Project = Depends(get_project), db: Session = Depends(session)):
@@ -313,10 +317,7 @@ def create_app(settings=None, *, transport=None):
 
     @app.get("/api/projects/{project_id}/analytics")
     def analytics(project: Project = Depends(connected_project)):
-        with ThreadPoolExecutor(max_workers=5) as pool:
-            totals = pool.map(lambda category: memory.source_list(client, kind=category, limit=1).get("total"), Category)
-            counts = dict(zip(Category, totals))
-        return {"categories": counts, "source": "Geniffy structured sources"}
+        return {"categories": memory.category_counts(client, project), "source": "Geniffy structured sources"}
 
     @app.get("/api/projects/{project_id}/benchmarks")
     def benchmarks(project: Project = Depends(get_project), db: Session = Depends(session)):

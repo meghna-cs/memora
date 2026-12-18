@@ -1,4 +1,19 @@
-import { useEffect, useState } from 'react';
+import { createContext, useCallback, useContext, useEffect, useRef, useSyncExternalStore } from 'react';
+import { ApiError, defaultPolicy, QueryCache } from './query-cache';
+import type { QueryPolicy } from './query-cache';
+
+export const ProjectSpaces = createContext<Readonly<Record<string, string>>>({});
+export const queries = new QueryCache();
+const getProjectId = (path: string) => path.match(/^\/projects\/([^/?]+)/)?.[1];
+
+function queryScope(path: string | null, projects: Readonly<Record<string, string>>) {
+  const id = path && getProjectId(path);
+  return id ? JSON.stringify([id, projects[id] ?? null]) : 'workspace';
+}
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('focus', () => queries.refreshStale());
+}
 
 export const categories = [
   'DECISION', 'FAILED_APPROACH', 'VERIFIED_FIX', 'BUG', 'ARCHITECTURE', 'CONVENTION',
@@ -8,7 +23,7 @@ export type Category = typeof categories[number];
 export interface Project {
   id: string; name: string; repository: string; space: string; credential_configured: boolean; created_at: string;
 }
-export interface Status { space: string; connected: boolean; key_configured: boolean; message?: string; expires_at?: string; expiry_source?: string }
+export interface Status { space: string; connected: boolean; key_configured: boolean; message?: string; expires_at?: string; expiry_source?: string; auth_failed?: boolean }
 export interface Handoff {
   task: string; source_agent: string; status: string; completed: string[]; verified_findings: string[];
   failed_attempts: { approach: string; reason: string }[]; files_modified: string[]; blockers: string[];
@@ -55,31 +70,128 @@ export async function api<T>(path: string, init?: RequestInit): Promise<T> {
   const data = await response.json().catch(() => null);
   if (!response.ok) {
     const detail = data?.detail;
-    throw new Error(typeof detail === 'string' ? detail
+    throw new ApiError(typeof detail === 'string' ? detail
       : Array.isArray(detail) ? detail.map((entry) => `${entry.field}: ${entry.message}`).join(' ')
-      : `Request failed (HTTP ${response.status}). Is the backend running?`);
+      : `Request failed (HTTP ${response.status}). Is the backend running?`, response.status);
   }
   if (data === null) throw new Error('The backend returned an unreadable response.');
   return data as T;
 }
 
-export function send<T>(path: string, method: string, data?: unknown) {
-  return api<T>(path, { method, body: data === undefined ? undefined : JSON.stringify(data) });
+export async function send<T>(path: string, method: string, data?: unknown) {
+  const id = getProjectId(path);
+  const base = id ? `/projects/${id}` : '';
+  let result: T;
+  try {
+    result = await api<T>(path, { method, body: data === undefined ? undefined : JSON.stringify(data) });
+  } catch (error) {
+    if (error instanceof ApiError && [401, 403].includes(error.status)) queries.clearAuthorization();
+    throw error;
+  }
+  if (!id && path === '/projects' || id && path === base) {
+    queries.invalidate((key) => key === '/projects' || key === base);
+    return result;
+  }
+  if (!id) return result;
+  const endpoint = path.slice(base.length);
+  const matches = (key: string, pattern: RegExp) => key.startsWith(`${base}/`) && pattern.test(key.slice(base.length));
+  if (/^\/(?:briefing|context|search|dead-ends|workflows\/[^/]+\/recall)$/.test(endpoint)) {
+    queries.invalidate((key) => key === `${base}/retrievals`);
+  } else if (endpoint === '/benchmarks') {
+    queries.invalidate((key) => key === `${base}/benchmarks`);
+  } else if (endpoint.startsWith('/facts/')) {
+    const factId = endpoint.split('/').at(-1);
+    queries.invalidate((key) => key === path, () => undefined, method !== 'DELETE');
+    queries.invalidate((key) => matches(key, /^\/facts(?:\?|$)/),
+      (old) => removeRow(old, 'memories', (row) => String(row.id) === factId));
+    if (method === 'DELETE') {
+      // Forgetting can also redact the underlying source. Drop hydrated details until reread.
+      queries.invalidate((key) => matches(key, /^\/memories\/[^/?]+$/), () => undefined);
+      queries.invalidate((key) => matches(key, /^\/(?:memories|workflows\/[^/?]+|handoffs)(?:\?|$)/));
+    }
+  } else if (/^\/(?:memories|handoffs|workflows)(?:\/|$)/.test(endpoint)) {
+    const record = result as RecordItem | undefined;
+    const deleted = method === 'DELETE' ? endpoint.split('/').at(-1) : undefined;
+    const recordId = deleted || record?.id;
+    const handoff = endpoint.startsWith('/handoffs');
+    const workflow = record?.workflow?.kind;
+    const category = record?.type;
+    queries.invalidate((key) => {
+      if (!key.startsWith(`${base}/`)) return false;
+      const suffix = key.slice(base.length);
+      if (recordId && suffix === `/memories/${recordId}`) return !deleted;
+      if (suffix === '/analytics' || suffix === '/summary' || /^\/facts(?:\?|$)/.test(suffix)) return true;
+      if (/^\/memories(?:\?|$)/.test(suffix)) {
+        const filter = new URL(key, 'http://memora.local').searchParams.get('category');
+        return !filter || !category || filter === category;
+      }
+      if (/^\/handoffs(?:\?|$)/.test(suffix)) return handoff || !!deleted;
+      return /^\/workflows\/[^/?]+(?:\?|$)/.test(suffix) &&
+        (!!deleted || suffix.split('?')[0] === `/workflows/${workflow}`);
+    }, (old, key) => {
+      if (recordId && key === `${base}/memories/${recordId}`) return deleted ? undefined : record;
+      if (!deleted) return old;
+      if (matches(key, /^\/facts(?:\?|$)/)) return removeRow(old, 'memories', (row) => {
+        return isFromSource(row, deleted);
+      });
+      return removeRow(old, 'items', (row) => row.id === deleted);
+    });
+    if (deleted) {
+      queries.invalidate((key) => key === `${base}/memories/${deleted}`, () => undefined, false);
+      queries.invalidate((key) => matches(key, /^\/facts\/\d+$/), (old) => {
+        if (!old || typeof old !== 'object') return old;
+        const fact = old as Record<string, unknown>;
+        return isFromSource(fact, deleted) ? undefined : fact;
+      }, false);
+    }
+  }
+  return result;
 }
 
-export function useApi<T>(path: string | null, revision = 0) {
-  const [state, setState] = useState<{ data?: T; error?: string; loading: boolean }>({ loading: true });
+function isFromSource(row: Record<string, unknown>, id: string) {
+  const source = row.source as { id?: string; source_id?: string } | undefined;
+  return [id, `source:${id}`].some((key) => [source?.id, source?.source_id, row.source_id].includes(key));
+}
+
+function removeRow(data: unknown, field: string, matches: (row: Record<string, unknown>) => boolean) {
+  if (!data || typeof data !== 'object') return data;
+  const page = data as Record<string, unknown>;
+  const rows = page[field];
+  if (!Array.isArray(rows)) return data;
+  const remaining = rows.filter((row) => !matches(row));
+  return remaining.length === rows.length ? data : {
+    ...page, [field]: remaining, total: typeof page.total === 'number' ? page.total - (rows.length - remaining.length) : page.total,
+  };
+}
+
+export function refreshReviewOnReturn(base: string) {
+  function refresh() {
+    window.removeEventListener('focus', refresh, true);
+    queries.invalidate((key) => key === `${base}/review` || key === `${base}/review/decided`);
+  }
+  window.addEventListener('focus', refresh, true);
+}
+
+export function useApi<T>(path: string | null, revision = 0, policy: QueryPolicy = defaultPolicy) {
+  const scope = queryScope(path, useContext(ProjectSpaces));
+  const entry = queries.entry(path, scope, policy);
+  const last = useRef({ entry, revision });
+  const subscribe = useCallback((listener: () => void) => queries.subscribe(entry, listener), [entry]);
+  const snapshot = useCallback(() => queries.snapshot<T>(entry), [entry]);
   useEffect(() => {
-    const controller = new AbortController();
-    if (!path) return;
-    setState({ loading: true });
-    api<T>(path, { signal: controller.signal }).then(
-      (data) => { if (!controller.signal.aborted) setState({ data, loading: false }); },
-      (error: Error) => { if (!controller.signal.aborted) setState({ error: error.message, loading: false }); },
-    );
-    return () => controller.abort();
-  }, [path, revision]);
-  return state;
+    const force = last.current.entry === entry && last.current.revision !== revision;
+    last.current = { entry, revision };
+    if (!entry) return;
+    void queries.ensure(entry, async () => {
+      if (entry.path !== '/geniffy/status') return api<T>(entry.path);
+      // This endpoint serves a public health summary, not Geniffy identity or credentials.
+      const { connected, space, key_configured, message, expires_at, expiry_source, auth_failed } =
+        await api<Status>(entry.path);
+      if (auth_failed) queries.clearAuthorization();
+      return { connected, space, key_configured, message, expires_at, expiry_source, auth_failed };
+    }, force);
+  }, [entry, revision]);
+  return useSyncExternalStore(subscribe, snapshot);
 }
 
 export const date = (value?: string) => value ? new Date(value).toLocaleString(undefined, {

@@ -35,10 +35,37 @@ def source_list(client, *, kind=None, agent=None, workflow=None, handoff_status=
         params.append(("label", f"memora_handoff_status:{handoff_status}"))
     if external_id:
         params.append(("external_id", external_id))
-    result = client.request("GET", "/v1/sources", params=params)
+    result = client.read("/v1/sources", params=params, ttl=0 if external_id else 15)
     if not isinstance(result.get("sources"), list):
         raise HTTPException(502, "Geniffy did not return the expected source list.")
     return result
+
+
+def category_counts(client, project):
+    def aggregate():
+        counts = dict.fromkeys(Category, 0)
+        seen = set()
+        cursor = 0
+        while True:
+            page = source_list(client, cursor=cursor, limit=200)
+            for source in page["sources"]:
+                if not belongs_to_project(source, project):
+                    continue
+                item_id = source_id(source)
+                if item_id in seen:
+                    continue
+                seen.add(item_id)
+                kind = (source.get("labels") or {}).get(LABEL)
+                if kind in counts:
+                    counts[kind] += 1
+            next_cursor = page.get("next")
+            if next_cursor is None:
+                return counts
+            if not isinstance(next_cursor, int) or next_cursor <= cursor:
+                raise HTTPException(502, "Geniffy returned an invalid source page cursor.")
+            cursor = next_cursor
+
+    return client.reads.get(("source-category-counts", project.id), 15, aggregate)
 
 
 def source_id(source):
@@ -64,6 +91,7 @@ def delete_source(client, project, item_id):
         source = client.request("GET", path).get("source")
     except HTTPException as exc:
         if exc.status_code == 404:
+            client.invalidate_memory(item_id)
             return
         raise
     if source_id(source) != item_id:
@@ -75,12 +103,14 @@ def delete_source(client, project, item_id):
     except HTTPException as exc:
         if exc.status_code != 404:
             raise
+    client.invalidate_memory(item_id)
 
 
-def detail(client, project, item_id, source=None):
+def detail(client, project, item_id, source=None, *, fresh=False):
+    ttl = 0 if fresh else 15
     if source is None:
-        source = client.request("GET", f"/v1/sources/{item_id}").get("source", {})
-    page = client.request("GET", f"/v1/sources/{item_id}/text", params={"limit": 100000})
+        source = client.read(f"/v1/sources/{item_id}", ttl=ttl).get("source", {})
+    page = client.read(f"/v1/sources/{item_id}/text", params={"limit": 100000}, ttl=ttl)
     text = page.get("text")
     if not isinstance(text, str):
         raise HTTPException(502, "Geniffy did not return source text.")
@@ -105,9 +135,23 @@ def detail(client, project, item_id, source=None):
     return {**record, "id": item_id, "learning_status": source.get("status"), "review_status": "unreviewed_note"}
 
 
-def list_records(client, project, **filters):
+def list_records(client, project, *, summary=False, **filters):
     result = source_list(client, **filters)
     sources = result["sources"]
+    if summary:
+        items = []
+        for source in sources:
+            if not belongs_to_project(source, project):
+                continue
+            labels = source["labels"]
+            items.append({
+                "id": source_id(source), "type": labels.get(LABEL, "PROJECT_CONTEXT"),
+                "title": source.get("title") or "Untitled source", "summary": "",
+                "source_agent": labels.get("memora_agent", "Unavailable"), "created_at": source.get("created_at"),
+                "learning_status": source.get("status"),
+            })
+        return {"items": items, "total": result.get("total"), "next": result.get("next")}
+
     def read(source):
         item_id = source_id(source)
         try:
@@ -117,8 +161,9 @@ def list_records(client, project, **filters):
                 raise
             return None
 
+    unique = {source_id(source): source for source in sources}
     with ThreadPoolExecutor(max_workers=5) as pool:
-        items = [item for item in pool.map(read, sources) if item is not None]
+        items = [item for item in pool.map(read, unique.values()) if item is not None]
     return {"items": items, "total": result.get("total"), "next": result.get("next")}
 
 
@@ -199,7 +244,7 @@ def _submit(client, project, data, *, previous=None, workflow=None):
     if not previous:
         matches = source_list(client, external_id=external_id, limit=1)["sources"]
         if matches:
-            existing = detail(client, project, source_id(matches[0]), matches[0])
+            existing = detail(client, project, source_id(matches[0]), matches[0], fresh=True)
             if existing.get("source_text_unavailable"):
                 raise HTTPException(409, "Remove the unavailable source before resubmitting this record.")
             attributions = existing.get("attributions") or [attribution(existing)]
@@ -232,7 +277,9 @@ def _submit(client, project, data, *, previous=None, workflow=None):
         "title": record["title"], "text": text, "external_id": external_id, "labels": labels,
     })
     source = result.get("source")
+    item_id = source_id(source)
+    client.invalidate_memory(item_id)
     return {
-        **record, "id": source_id(source), "learning_status": source.get("status"),
+        **record, "id": item_id, "learning_status": source.get("status"),
         "review_status": "unreviewed_note", "duplicate": duplicate,
     }

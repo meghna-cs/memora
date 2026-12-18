@@ -16,14 +16,13 @@ export function Explorer({ base }: { base: string }) {
   const [factStatus, setFactStatus] = useState('');
   const [mode, setMode] = useState<'records' | 'learned'>('records');
   const [cursor, setCursor] = useState(0);
-  const [revision, setRevision] = useState(0);
   const [showForm, setShowForm] = useState(false);
   const [agentFilter, setAgentFilter] = useState('');
   const params = new URLSearchParams({ cursor: String(cursor) });
   if (category) params.set('category', category);
   if (agentFilter) params.set('agent', agentFilter);
-  const records = useApi<Records>(mode === 'records' ? `${base}/memories?${params}` : null, revision);
-  const facts = useApi<NativeResult>(mode === 'learned' ? `${base}/facts?cursor=${cursor}` : null, revision);
+  const records = useApi<Records>(mode === 'records' ? `${base}/memories?${params}` : null);
+  const facts = useApi<NativeResult>(mode === 'learned' ? `${base}/facts?cursor=${cursor}` : null);
   const next = mode === 'learned' ? facts.data?.next : records.data?.next;
   const filtered = records.data?.items.filter((item) =>
     [item.title, item.summary, item.source_agent, item.details, item.evidence].some((field) => field?.toLowerCase().includes(query.toLowerCase()))
@@ -34,7 +33,7 @@ export function Explorer({ base }: { base: string }) {
   return <>
     <Heading title="Memory Explorer" subtitle="Browse engineering records and the facts Geniffy learned from this project."
       action={<button className="button primary" onClick={() => setShowForm(!showForm)}><Plus size={17} />{showForm ? 'Close form' : 'Add record'}</button>} />
-    {showForm && <RecordForm base={base} saved={() => setRevision((n) => n + 1)} />}
+    {showForm && <RecordForm base={base} />}
     <Recall base={base} startTask={route.get('task') === '1'} />
     <Panel title="Project memory">
       <div className="actions tabs">
@@ -99,7 +98,7 @@ function Recall({ base, startTask }: { base: string; startTask: boolean }) {
   </Panel>;
 }
 
-function RecordForm({ base, saved }: { base: string; saved: () => void }) {
+function RecordForm({ base }: { base: string }) {
   const action = useAction();
   const [kind, setKind] = useState('PROJECT_CONTEXT');
   const prompt = kind === 'ARCHITECTURE' || kind === 'DECISION' ? 'Context, decision, alternatives, trade-offs, consequences'
@@ -109,7 +108,7 @@ function RecordForm({ base, saved }: { base: string; saved: () => void }) {
     const form = event.currentTarget; const d = values(event);
     void action.run(async () => {
       await send(`${base}/memories`, 'POST', { ...d, confidence: d.confidence === '' ? null : Number(d.confidence), related_memories: lines(d.related_memories) });
-      form.reset(); saved();
+      form.reset();
     }, 'Geniffy accepted the record. Check its learning status in Memory Explorer.');
   }}>
     <div className="form-row"><label>Category<select name="type" value={kind} onChange={(event) => setKind(event.target.value)}>
@@ -128,14 +127,13 @@ function RecordForm({ base, saved }: { base: string; saved: () => void }) {
 }
 
 export function Handoffs({ base }: { base: string }) {
-  const [revision, setRevision] = useState(0);
   const [cursor, setCursor] = useState(0);
   const [showForm, setShowForm] = useState(false);
-  const handoffs = useApi<Records>(`${base}/handoffs?cursor=${cursor}`, revision);
+  const handoffs = useApi<Records>(`${base}/handoffs?cursor=${cursor}`);
   return <>
     <Heading title="Agent Handoffs" subtitle="Keep track of completed work, blockers, and the next task a fresh agent can pick up."
       action={<button className="button primary" onClick={() => setShowForm(!showForm)}><Plus size={17} />{showForm ? 'Close form' : 'New handoff'}</button>} />
-    {showForm && <Dialog title="New agent handoff" close={() => setShowForm(false)}><HandoffForm path={`${base}/handoffs`} finished={() => { setShowForm(false); setRevision((n) => n + 1); }} /></Dialog>}
+    {showForm && <Dialog title="New agent handoff" close={() => setShowForm(false)}><HandoffForm path={`${base}/handoffs`} finished={() => setShowForm(false)} /></Dialog>}
     <Panel title="Shared handoffs"><Feedback {...handoffs} />
       {handoffs.data?.items.length === 0 && <Feedback empty="No handoffs have been recorded for this project." />}
       <ul className="handoff-rows">{handoffs.data?.items.map((item) => <li key={item.id}>
@@ -182,8 +180,7 @@ function HandoffForm({ path, previous, finished }: { path: string; previous?: Ha
 export function MemoryDetail({ base }: { base: string }) {
   const { id } = useParams();
   const path = `${base}/memories/${encodeURIComponent(id ?? '')}`;
-  const [revision, setRevision] = useState(0);
-  const state = useApi<RecordItem>(path, revision);
+  const state = useApi<RecordItem>(path);
   const action = useAction();
   const [remove, setRemove] = useState(false);
   const [editHandoff, setEditHandoff] = useState(false);
@@ -230,7 +227,7 @@ export function MemoryDetail({ base }: { base: string }) {
     </Dialog>}
     {item.handoff && editHandoff && <Dialog title="Update handoff" close={() => setEditHandoff(false)}>
       <HandoffForm key={item.updated_at} path={`${base}/handoffs/${item.id}`} previous={item.handoff}
-        finished={() => { setEditHandoff(false); setRevision((n) => n + 1); }} />
+        finished={() => setEditHandoff(false)} />
     </Dialog>}
   </>;
 }
@@ -238,8 +235,7 @@ export function MemoryDetail({ base }: { base: string }) {
 export function FactDetail({ base }: { base: string }) {
   const { id } = useParams();
   const path = `${base}/facts/${encodeURIComponent(id ?? '')}`;
-  const [revision, setRevision] = useState(0);
-  const fact = useApi<Record<string, unknown>>(path, revision);
+  const fact = useApi<Record<string, unknown>>(path);
   const action = useAction();
   const [remove, setRemove] = useState(false);
   const navigate = useNavigate();
@@ -249,7 +245,7 @@ export function FactDetail({ base }: { base: string }) {
         <pre className="output">{JSON.stringify(fact.data, null, 2)}</pre></details>
         <form className="form" onSubmit={(event) => {
           const data = values(event);
-          void action.run(async () => { await send(path, 'PATCH', data); setRevision((n) => n + 1); }, 'Geniffy applied the correction.');
+          void action.run(async () => { await send(path, 'PATCH', data); }, 'Geniffy applied the correction.');
         }}><label>Corrected statement<textarea name="text" required maxLength={2000} /></label>
           <div className="actions"><button className="button primary" disabled={action.pending}>Correct in Geniffy</button>
             <button type="button" className="button danger" disabled={action.pending} onClick={() => setRemove(true)}>Forget fact</button></div><ActionResult {...action} />

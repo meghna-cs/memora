@@ -17,7 +17,7 @@ test('offline navigation, empty data, filters, validation and request errors', a
   });
   await page.goto('/');
   await expect(page.getByRole('heading', { name: 'Overview' })).toBeVisible();
-  await expect(page.getByText('Loading from MEMORA').first()).toBeVisible();
+  await expect(page.getByRole('status', { name: 'Loading section' }).first()).toBeVisible();
   waitForRecords = false;
   releaseList();
   await expect(page.getByText('Geniffy could not be reached.')).toBeVisible();
@@ -33,6 +33,45 @@ test('offline navigation, empty data, filters, validation and request errors', a
   for (const name of ['Projects', 'Review Queue', 'Agent Handoffs', 'Workflow Studio', 'Analytics', 'Settings']) {
     await page.getByRole('navigation').getByRole('link', { name }).click();
     await expect(page.getByRole('heading', { name, exact: true })).toBeVisible();
+  }
+});
+
+test('deleting a source removes it from cached Overview before the refresh returns', async ({ page }) => {
+  const deleted = { id: 'discarded', title: 'Discarded source', type: 'DECISION', summary: 'Test only' };
+  const retained = { id: 'retained', title: 'Retained source', type: 'DECISION', summary: 'Test only' };
+  let removed = false;
+  let release!: () => void;
+  const blocked = new Promise<void>((resolve) => { release = resolve; });
+  await page.route('**/api/**', async (route) => {
+    const path = new URL(route.request().url()).pathname;
+    if (path === '/api/projects') return route.fulfill({ json: [{ id: 'memora', name: 'MEMORA', space: 'team_nova' }] });
+    if (path.endsWith('/geniffy/status')) return route.fulfill({ json: { connected: false } });
+    if (path.endsWith('/memories/discarded')) {
+      if (route.request().method() === 'DELETE') {
+        removed = true;
+        return route.fulfill({ status: 204 });
+      }
+      return route.fulfill({ json: deleted });
+    }
+    if (path.endsWith('/memories')) {
+      if (removed) await blocked;
+      const items = removed ? [retained] : [deleted, retained];
+      return route.fulfill({ json: { items, total: items.length } });
+    }
+    return route.fulfill({ json: { items: [], total: 0, categories: {} } });
+  });
+  try {
+    await page.goto('/');
+    await page.getByRole('link', { name: /Discarded source/ }).click();
+    await page.getByRole('button', { name: 'Delete Geniffy source' }).click();
+    await page.getByRole('button', { name: 'Confirm source deletion' }).click();
+    await expect(page.getByRole('heading', { name: 'Memory Explorer' })).toBeVisible();
+    await page.getByRole('navigation').getByRole('link', { name: 'Overview' }).click();
+    await expect(page.getByRole('link', { name: /Retained source/ })).toBeVisible();
+    await expect(page.getByRole('link', { name: /Discarded source/ })).toHaveCount(0);
+    await expect(page.getByText('Refreshing…').first()).toBeVisible();
+  } finally {
+    release();
   }
 });
 

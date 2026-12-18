@@ -1,18 +1,18 @@
 import { useState } from 'react';
 import { Activity, ArrowRight, ArrowUpRight, BookOpen, GitPullRequest, ShieldCheck, Network, Terminal, Database } from 'lucide-react';
 import { Link } from 'react-router-dom';
-import { date, label, send, useApi } from './api';
+import { date, label, refreshReviewOnReturn, send, useApi } from './api';
 import type { Benchmark, NativeResult, Project, Records, Retrievals, Status } from './api';
 import { ActionResult, Dialog, Feedback, Heading, NativeList, Panel, RecordList, StatusTag, useAction, values } from './components';
 
 const reviewUrl = 'https://geniffy.com/app/skills/review';
 
 export function Overview({ project, base }: { project: Project; base: string }) {
-  const records = useApi<Records>(`${base}/memories?limit=5`);
+  const records = useApi<Records>(`${base}/memories?limit=5&view=summary`);
   const facts = useApi<NativeResult>(`${base}/facts`);
   const handoffs = useApi<Records>(`${base}/handoffs`);
   const activity = useApi<NativeResult>(`${base}/activity`);
-  const fixes = useApi<Records>(`${base}/memories?category=VERIFIED_FIX&limit=4`);
+  const counts = useApi<{ categories: Record<string, number> }>(`${base}/analytics`);
   const retrieval = useApi<Retrievals>(`${base}/retrievals`);
   const trials = useApi<Benchmark[]>(`${base}/benchmarks`);
   const measurements = Array.isArray(trials.data) ? trials.data : [];
@@ -26,7 +26,7 @@ export function Overview({ project, base }: { project: Project; base: string }) 
   const completed = handoffs.data?.items.filter((row) => row.handoff?.status === 'completed').length;
   const stats = [
     ['Learned memories', facts.data?.total, BookOpen], ['Engineering records', records.data?.total, Activity],
-    ['Verified fixes', fixes.data?.total, ShieldCheck], ['Completed handoffs · recent', completed, GitPullRequest],
+    ['Verified fixes', counts.data?.categories?.VERIFIED_FIX, ShieldCheck], ['Completed handoffs · recent', completed, GitPullRequest],
   ] as const;
   return <>
     <div className="command-hero">
@@ -85,7 +85,7 @@ function ProjectRow({ project, status, select, edit }: { project: Project; statu
       <button className="button small" onClick={edit}>Edit project</button></div></td></tr>;
 }
 
-export function Projects({ projects, refresh, select, status }: { projects: Project[]; refresh: () => void; select: (id: string) => void; status?: Status }) {
+export function Projects({ projects, select, status }: { projects: Project[]; select: (id: string) => void; status?: Status }) {
   const action = useAction();
   const [editing, setEditing] = useState<Project>();
   const [open, setOpen] = useState(false);
@@ -106,7 +106,7 @@ export function Projects({ projects, refresh, select, status }: { projects: Proj
           const form = event.currentTarget; const data = values(event);
           void action.run(async () => {
             await send(editing ? `/projects/${editing.id}` : '/projects', editing ? 'PATCH' : 'POST', data);
-            form.reset(); refresh(); setOpen(false);
+            form.reset(); setOpen(false);
           }, editing ? 'Project metadata updated.' : 'Project registered.');
         }}>
           <label>Project name<input name="name" defaultValue={editing?.name} maxLength={200} required /></label>
@@ -129,7 +129,7 @@ export function Review({ base }: { base: string }) {
   const entries = tab === 'queue' ? queue.data?.items : decided.data?.findings;
   return <>
     <Heading title="Review Queue" subtitle="Inspect the real Geniffy queue for learned rules, attempts, and skills."
-      action={<a className="button primary" href={reviewUrl} target="_blank" rel="noreferrer">Open Geniffy Review <ArrowRight size={15} /></a>} />
+      action={<a className="button primary" href={reviewUrl} target="_blank" rel="noreferrer" onClick={() => refreshReviewOnReturn(base)}>Open Geniffy Review <ArrowRight size={15} /></a>} />
     <div className="review-banner"><ShieldCheck size={20} /><div><strong>Review-first</strong><p>Geniffy controls whether draft lessons can reach agents.</p></div>
       <StatusTag value={queue.data?.review_first === true ? 'enabled' : queue.data?.review_first === false ? 'off' : 'unavailable'} />
     </div>
@@ -150,9 +150,8 @@ export function Review({ base }: { base: string }) {
 }
 
 export function Analytics({ base }: { base: string }) {
-  const [revision, setRevision] = useState(0);
   const stats = useApi<{ categories: { [key: string]: number | null } }>(`${base}/analytics`);
-  const benchmark = useApi<Benchmark[]>(`${base}/benchmarks`, revision);
+  const benchmark = useApi<Benchmark[]>(`${base}/benchmarks`);
   const action = useAction();
   const [manual, setManual] = useState(false);
   const telemetry = useApi<Retrievals>(`${base}/retrievals`);
@@ -191,7 +190,7 @@ export function Analytics({ base }: { base: string }) {
         const form = event.currentTarget; const d = values(event);
         const payload = { ...d, seconds: Number(d.seconds), repeated_failures: Number(d.repeated_failures),
           attempts: Number(d.attempts), tool_calls: d.tool_calls ? Number(d.tool_calls) : null, completed: d.completed === 'yes' };
-        void action.run(async () => { await send(`${base}/benchmarks`, 'POST', payload); form.reset(); setRevision((n) => n + 1); setManual(false); }, 'Measurement recorded.');
+        void action.run(async () => { await send(`${base}/benchmarks`, 'POST', payload); form.reset(); setManual(false); }, 'Measurement recorded.');
       }}>
         <label>Trial identifier<input name="trial" required maxLength={200} /></label>
         <label>Task<input name="task" required maxLength={200} /></label>

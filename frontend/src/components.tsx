@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import type { FormEvent, ReactNode } from 'react';
-import { AlertTriangle, ArrowUpRight, Database, LoaderCircle, X } from 'lucide-react';
+import { AlertTriangle, ArrowUpRight, Database, X } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import { date, label } from './api';
 import type { NativeItem, RecordItem } from './api';
@@ -13,9 +13,16 @@ export function Heading({ title, subtitle, action }: { title: string; subtitle: 
   return <div className="heading"><div><h1>{title}</h1><p>{subtitle}</p></div>{action}</div>;
 }
 
-export function Feedback({ loading, error, empty }: { loading?: boolean; error?: string; empty?: string }) {
-  if (loading) return <p className="feedback" role="status"><LoaderCircle className="spin" size={17} />Loading from MEMORA</p>;
-  if (error) return <p className="feedback error" role="alert"><AlertTriangle size={17} />{error}</p>;
+export function Feedback({ loading, refreshing, data, error, empty }: {
+  loading?: boolean; refreshing?: boolean; data?: unknown; error?: string; empty?: string;
+}) {
+  if (loading) return <div className="skeleton" role="status" aria-label="Loading section">
+    <span /><span /><span />
+  </div>;
+  if (error) return <p className={`feedback ${data === undefined ? 'error' : ''}`} role={data === undefined ? 'alert' : 'status'}>
+    <AlertTriangle size={17} />{data === undefined ? error : `Showing last loaded data. ${error}`}
+  </p>;
+  if (refreshing) return <p className="feedback" role="status">Refreshing…</p>;
   if (empty) return <p className="feedback"><Database size={17} />{empty}</p>;
   return null;
 }
@@ -45,7 +52,7 @@ export function RecordList({ items }: { items: RecordItem[] }) {
   return <ul className="records">{items.map((item) =>
     <li key={item.id}><Link to={`/memory/${item.id}`}><div>
       <span className={`tag ${item.type === 'FAILED_APPROACH' ? 'amber' : item.type === 'VERIFIED_FIX' ? 'mint' : ''}`}>{label(item.type)}</span>
-      <strong>{item.title}</strong><span className="muted">{item.handoff ? label(item.handoff.status) : item.summary}</span>
+      <strong>{item.title}</strong>{(item.handoff || item.summary) && <span className="muted">{item.handoff ? label(item.handoff.status) : item.summary}</span>}
     </div><div className="record-meta"><span>{item.source_agent}</span><time>{date(item.created_at)}</time>
       <StatusTag value={item.handoff?.status || item.learning_status} />
       {item.confidence != null && <small>Confidence {item.confidence}</small>}
