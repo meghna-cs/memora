@@ -1,0 +1,92 @@
+import { useEffect, useRef, useState } from 'react';
+import type { FormEvent, ReactNode } from 'react';
+import { AlertTriangle, ArrowUpRight, Database, LoaderCircle, X } from 'lucide-react';
+import { Link } from 'react-router-dom';
+import { date, label } from './api';
+import type { NativeItem, RecordItem } from './api';
+
+export function Panel({ title, children, action }: { title: string; children: ReactNode; action?: ReactNode }) {
+  return <section className="panel"><header className="panel-head"><h2>{title}</h2>{action}</header>{children}</section>;
+}
+
+export function Heading({ title, subtitle, action }: { title: string; subtitle: string; action?: ReactNode }) {
+  return <div className="heading"><div><h1>{title}</h1><p>{subtitle}</p></div>{action}</div>;
+}
+
+export function Feedback({ loading, error, empty }: { loading?: boolean; error?: string; empty?: string }) {
+  if (loading) return <p className="feedback" role="status"><LoaderCircle className="spin" size={17} />Loading from MEMORA</p>;
+  if (error) return <p className="feedback error" role="alert"><AlertTriangle size={17} />{error}</p>;
+  if (empty) return <p className="feedback"><Database size={17} />{empty}</p>;
+  return null;
+}
+
+export function Dialog({ title, close, children }: { title: string; close: () => void; children: ReactNode }) {
+  const ref = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    const node = ref.current;
+    node?.showModal();
+    return () => node?.close();
+  }, []);
+  return <dialog ref={ref} className="dialog" aria-label={title} onCancel={(event) => { event.preventDefault(); close(); }}>
+    <header className="panel-head"><h2>{title}</h2><button type="button" aria-label="Close dialog" className="icon-button" onClick={close}><X size={19} /></button></header>
+    {children}
+  </dialog>;
+}
+
+export function StatusTag({ value }: { value?: string }) {
+  const tone = ['learned', 'completed', 'resolved', 'accepted', 'connected', 'approved'].includes(value ?? '') ? 'mint'
+    : ['failed', 'rejected', 'unavailable'].includes(value ?? '') ? 'red'
+      : ['reading', 'handoff_pending', 'draft', 'proposed', 'investigating', 'pending', 'off'].includes(value ?? '') ? 'amber' : '';
+  return <span className={`tag ${tone}`}>{label(value)}</span>;
+}
+
+export function RecordList({ items }: { items: RecordItem[] }) {
+  if (!items.length) return <Feedback empty="No engineering records match this view." />;
+  return <ul className="records">{items.map((item) =>
+    <li key={item.id}><Link to={`/memory/${item.id}`}><div>
+      <span className={`tag ${item.type === 'FAILED_APPROACH' ? 'amber' : item.type === 'VERIFIED_FIX' ? 'mint' : ''}`}>{label(item.type)}</span>
+      <strong>{item.title}</strong><span className="muted">{item.handoff ? label(item.handoff.status) : item.summary}</span>
+    </div><div className="record-meta"><span>{item.source_agent}</span><time>{date(item.created_at)}</time>
+      <StatusTag value={item.handoff?.status || item.learning_status} />
+      {item.confidence != null && <small>Confidence {item.confidence}</small>}
+      <ArrowUpRight size={15} /></div></Link></li>,
+  )}</ul>;
+}
+
+export function NativeList({ items, empty, factLinks = false }: { items: NativeItem[]; empty: string; factLinks?: boolean }) {
+  if (!items.length) return <Feedback empty={empty} />;
+  return <ul className="records">{items.map((item, index) => {
+    const heading = item.title || item.subject || item.statement || item.text || item.line || item.summary || item.tool || `Geniffy item ${item.id ?? index + 1}`;
+    const factId = String(item.id ?? '');
+    return <li key={factId || index} className="native-row">
+      {factLinks && /^\d+$/.test(factId) ? <Link to={`/facts/${factId}`}><strong>{heading}</strong><ArrowUpRight size={15} /></Link> : <strong>{heading}</strong>}
+      {item.text && item.text !== heading && <p>{item.text}</p>}
+      {item.card && <pre className="output">{item.card}</pre>}
+      {(item.kind || item.status) && <span className="tag">{label(item.status || item.kind)}</span>}
+      {(item.created_at || item.learned_at) && <small>{date(item.created_at || item.learned_at)}</small>}
+    </li>;
+  })}</ul>;
+}
+
+export function useAction() {
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+  async function run(operation: () => Promise<void>, success = '') {
+    setPending(true); setError(''); setNotice('');
+    try { await operation(); setNotice(success); }
+    catch (failure) { setError(failure instanceof Error ? failure.message : 'The operation failed.'); }
+    finally { setPending(false); }
+  }
+  return { pending, error, notice, run };
+}
+
+export function ActionResult({ error, notice }: { error: string; notice: string }) {
+  return <>{error && <Feedback error={error} />}{notice && <p className="notice" role="status">{notice}</p>}</>;
+}
+
+export const values = (event: FormEvent<HTMLFormElement>) => {
+  event.preventDefault();
+  return Object.fromEntries(new FormData(event.currentTarget).entries()) as { [key: string]: string };
+};
+export const lines = (value: string) => value.split('\n').map((line) => line.trim()).filter(Boolean);

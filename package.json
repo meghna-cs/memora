@@ -1,0 +1,14 @@
+{
+  "name": "memora",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.9.0"
+  },
+  "scripts": {
+    "check": "node --check scripts/geniffy-proof.mjs && node --check src/geniffy.mjs",
+    "geniffy:proof": "node --env-file-if-exists=.env scripts/geniffy-proof.mjs proof",
+    "geniffy:read": "node --env-file-if-exists=.env scripts/geniffy-proof.mjs read"
+  }
+}
