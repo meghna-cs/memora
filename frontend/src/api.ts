@@ -1,15 +1,12 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useSyncExternalStore } from 'react';
-import { ApiError, defaultPolicy, QueryCache } from './query-cache';
-import type { QueryPolicy } from './query-cache';
+import { ApiError, defaultPolicy, QueryCache, queryScope } from './query-cache';
+import type { QueryAccess, QueryPolicy } from './query-cache';
 
-export const ProjectSpaces = createContext<Readonly<Record<string, string>>>({});
+export const QueryContext = createContext<{
+  spaces: Readonly<Record<string, string>>; access?: QueryAccess;
+}>({ spaces: {} });
 export const queries = new QueryCache();
 const getProjectId = (path: string) => path.match(/^\/projects\/([^/?]+)/)?.[1];
-
-function queryScope(path: string | null, projects: Readonly<Record<string, string>>) {
-  const id = path && getProjectId(path);
-  return id ? JSON.stringify([id, projects[id] ?? null]) : 'workspace';
-}
 
 if (typeof window !== 'undefined') {
   window.addEventListener('focus', () => queries.refreshStale());
@@ -63,9 +60,14 @@ export interface Benchmark {
 }
 
 export async function api<T>(path: string, init?: RequestInit): Promise<T> {
+  const headers = new Headers(init?.headers);
+  if (init?.body) headers.set('Content-Type', 'application/json');
   const response = await fetch(`/api${path}`, {
-    ...init, headers: init?.body ? { 'Content-Type': 'application/json' } : undefined,
+    ...init, headers, credentials: 'same-origin',
   });
+  if (response.headers.get('X-MEMORA-Session') === 'invalid' && path !== '/auth/me') {
+    window.dispatchEvent(new Event('memora:session-invalid'));
+  }
   if (response.status === 204) return undefined as T;
   const data = await response.json().catch(() => null);
   if (!response.ok) {
@@ -172,8 +174,13 @@ export function refreshReviewOnReturn(base: string) {
   window.addEventListener('focus', refresh, true);
 }
 
-export function useApi<T>(path: string | null, revision = 0, policy: QueryPolicy = defaultPolicy) {
-  const scope = queryScope(path, useContext(ProjectSpaces));
+const workspacePolicy: QueryPolicy = { ...defaultPolicy, staleMs: 0 };
+
+export function useApi<T>(path: string | null, revision = 0,
+  policy: QueryPolicy = path?.match(/^\/workspaces(?:\/|$)/) ? workspacePolicy : defaultPolicy) {
+  const { spaces, access } = useContext(QueryContext);
+  const project = (path && getProjectId(path)) || null;
+  const scope = queryScope(project, project ? spaces[project] ?? null : null, access);
   const entry = queries.entry(path, scope, policy);
   const last = useRef({ entry, revision });
   const subscribe = useCallback((listener: () => void) => queries.subscribe(entry, listener), [entry]);
@@ -184,7 +191,7 @@ export function useApi<T>(path: string | null, revision = 0, policy: QueryPolicy
     if (!entry) return;
     void queries.ensure(entry, async () => {
       if (entry.path !== '/geniffy/status') return api<T>(entry.path);
-      // This endpoint serves a public health summary, not Geniffy identity or credentials.
+      // The backend only returns health fields for the authorized demo account.
       const { connected, space, key_configured, message, expires_at, expiry_source, auth_failed } =
         await api<Status>(entry.path);
       if (auth_failed) queries.clearAuthorization();

@@ -37,6 +37,16 @@ button:disabled { opacity: .58; cursor: wait; }
 .sidebar footer { padding: 13px 10px 0; margin-top: auto; border-top: 1px solid var(--line); font-size: 13px; }
 .sidebar footer div, .topbar span { display: flex; align-items: center; gap: 8px; }
 .sidebar footer small { color: var(--muted); }
+.sidebar footer .dashboard-account { align-items: flex-start; flex-direction: column; gap: 6px; margin-top: 12px; overflow-wrap: anywhere; }
+.dashboard-account button { min-height: 33px; padding-inline: 11px; font-size: 12px; }
+.workspace-controls, .workspace-account { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.workspace-controls label { flex-wrap: wrap; max-width: 100%; }
+.workspace-controls select { max-width: min(28ch, 100%); }
+.workspace-account { overflow-wrap: anywhere; }
+.workspace-area h1, .workspace-area .panel-head h2, .workspace-area .records strong, .workspace-area .project-repository { overflow-wrap: anywhere; }
+.member-row { flex-wrap: wrap; align-items: center; }
+.member-row > div { min-width: 0; }
+.member-row .actions { margin: 0; }
 .dot { width: 8px; height: 8px; border-radius: 100%; background: #c59175; }
 .dot.online { background: #75d8b0; }
 .workspace { min-width: 0; background: linear-gradient(160deg, #111521, #0e1018 58%); }

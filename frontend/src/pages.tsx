@@ -4,6 +4,7 @@ import { Link } from 'react-router-dom';
 import { date, label, refreshReviewOnReturn, send, useApi } from './api';
 import type { Benchmark, NativeResult, Project, Records, Retrievals, Status } from './api';
 import { ActionResult, Dialog, Feedback, Heading, NativeList, Panel, RecordList, StatusTag, useAction, values } from './components';
+import { dashboardPath } from './routes';
 
 const reviewUrl = 'https://geniffy.com/app/skills/review';
 
@@ -34,7 +35,7 @@ export function Overview({ project, base }: { project: Project; base: string }) 
         <div className="hero-space"><span className="dot online" />{project.name} / {project.space}</div>
         <h1>Overview</h1>
         <p>Start with what your team already knows. Retrieve evidence, avoid repeated fixes, and pick up unfinished work.</p>
-        <Link className="button primary" to="/memory?task=1"><Terminal size={16} /> Start with project memory <ArrowRight size={15} /></Link>
+        <Link className="button primary" to={dashboardPath('/memory?task=1')}><Terminal size={16} /> Start with project memory <ArrowRight size={15} /></Link>
       </div>
       <div className="flow" aria-label="Agent A saves to Geniffy, then Agent B retrieves">
         <div><span><Terminal size={20} /></span><strong>Agent A</strong><small>Save evidence</small></div>
@@ -50,15 +51,15 @@ export function Overview({ project, base }: { project: Project; base: string }) 
     </div></div>
     <div className="overview-grid">
       <div className="stack">
-      <Panel title="Recent engineering records" action={<Link to="/memory">View all</Link>}>
+      <Panel title="Recent engineering records" action={<Link to={dashboardPath('/memory')}>View all</Link>}>
         <Feedback {...records} />{records.data && <RecordList items={records.data.items} />}
       </Panel>
-      <Panel title="Recent handoffs" action={<Link to="/handoffs">Open handoffs</Link>}>
+      <Panel title="Recent handoffs" action={<Link to={dashboardPath('/handoffs')}>Open handoffs</Link>}>
         <Feedback {...handoffs} />{handoffs.data && <RecordList items={handoffs.data.items.slice(0, 4)} />}
       </Panel>
       </div>
       <div className="stack">
-      <Panel title="Retrieval activity" action={<Link to="/analytics">Analytics</Link>}>
+      <Panel title="Retrieval activity" action={<Link to={dashboardPath('/analytics')}>Analytics</Link>}>
         <Feedback {...retrieval} empty={retrieval.data?.items.length === 0 ? 'No dashboard retrievals recorded.' : undefined} />
         <ul className="signal-list">{retrieval.data?.items.slice(0, 6).map((item) => <li key={item.id}>
           <Activity size={15} /><div><strong>{item.mode}</strong><small>{date(item.created_at)}</small></div>

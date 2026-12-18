@@ -3,26 +3,37 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from time import perf_counter
 from typing import Annotated, Literal
+from urllib.parse import urlsplit
 import logging
+import os
 
-from fastapi import Depends, FastAPI, HTTPException, Path, Query, Request, Response
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Path, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import JSONResponse
-from sqlalchemy import create_engine, select
+from sqlalchemy import select, text
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
 
 from . import memory
+from .auth import Authentication
 from .feature_workflows import WorkflowInput, as_memory
 from .config import PROJECT_PATTERN, Settings
+from .database import create_database_engine, initialize_database
 from .geniffy import Geniffy, SECRET, redact, reject_sensitive
 from .models import (
-    Base, Benchmark, BenchmarkInput, Category, Correction, Cue, HandoffInput, MemoryInput, Project, ProjectInput,
+    Benchmark, BenchmarkInput, Category, Correction, Cue, HandoffInput, MemoryInput, Project, ProjectInput,
     ProjectMetadata, Retrieval,
 )
+from .providers import ProjectMemory, ProjectProviders
+from .project_provisioning import PendingGeniffyProvisioner
+from .workspace_projects import workspace_project_router
+from .workspaces import workspace_router
+from .workspace_members import workspace_members_router
+from .web import WebBuild
+from .invitation_delivery import InvitationDelivery
 
 ProjectId = Annotated[str, Path(pattern=PROJECT_PATTERN)]
 RecordId = Annotated[str, Path(pattern=r"^[a-zA-Z0-9_-]{1,100}$")]
@@ -31,47 +42,81 @@ WorkflowKind = Literal["architecture", "repo", "review", "incident"]
 logger = logging.getLogger(__name__)
 
 
-def create_app(settings=None, *, transport=None):
+def create_app(settings=None, *, transport=None, providers: ProjectProviders | None = None, invitation_transport=None):
+    if os.environ.get("MEMORA_GENIFFY_OPERATOR_KEY") or os.environ.get("MEMORA_VAULT_WORKER_TOKEN"):
+        raise RuntimeError("Worker provisioning credentials must be removed from the API process environment.")
     settings = settings or Settings.load()
-    kwargs = {"connect_args": {"check_same_thread": False}}
-    if settings.database_url.endswith(":memory:"):
-        kwargs["poolclass"] = StaticPool
-    engine = create_engine(settings.database_url, **kwargs)
-    client = Geniffy(settings.key.get_secret_value(), settings.space, transport)
+    web = WebBuild(settings.web_dist) if settings.web_dist is not None else None
+    engine = create_database_engine(settings.database_url)
+    auth = Authentication(engine, settings)
+    delivery = (InvitationDelivery(settings.invitation_from, settings.resend_api_key, transport=invitation_transport)
+                if settings.invitation_from else None)
+    demo = settings.profile == "demo"
+    if providers is None:
+        if demo:
+            client = Geniffy(settings.key.get_secret_value(), settings.space, transport)
+            providers = ProjectProviders(client, diagnostic=client)
+        else:
+            providers = ProjectProviders()
 
     @asynccontextmanager
     async def lifespan(app):
-        Base.metadata.create_all(engine)
-        with Session(engine) as db:
-            if db.get(Project, "memora") is None:
-                db.add(Project(id="memora", name="MEMORA", repository="", space=settings.space))
-                db.commit()
-        yield
-        client.client.close()
-        engine.dispose()
+        try:
+            try:
+                initialize_database(engine, demo_space=settings.space if demo else None,
+                                    bootstrap=isinstance(engine.pool, StaticPool), require_revision=web is not None)
+            except SQLAlchemyError:
+                if web is None:
+                    raise
+                raise RuntimeError("The hosted MEMORA database is unavailable during startup.") from None
+            yield
+        finally:
+            if delivery is not None:
+                delivery.close()
+            providers.close()
+            engine.dispose()
 
-    app = FastAPI(title="MEMORA", lifespan=lifespan)
-    app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1", "testserver"])
+    app = FastAPI(title="MEMORA", lifespan=lifespan, docs_url=None if web else "/docs",
+                  redoc_url=None if web else "/redoc", openapi_url=None if web else "/openapi.json")
+    protected = APIRouter(dependencies=[Depends(auth.require_demo_owner)])
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1", "testserver",
+                                                           urlsplit(settings.frontend_origin).hostname])
     app.add_middleware(
         CORSMiddleware, allow_origins=[settings.frontend_origin], allow_methods=["GET", "POST", "PATCH", "DELETE"],
-        allow_headers=["Content-Type"],
+        allow_headers=["Content-Type"], allow_credentials=True, expose_headers=["X-MEMORA-Session"],
     )
 
     @app.middleware("http")
     async def prevent_cross_origin_writes(request: Request, next_call):
-        if request.method in {"POST", "PATCH", "DELETE"}:
-            origin = request.headers.get("origin")
-            if origin and origin not in {settings.frontend_origin, str(request.base_url).rstrip("/")}:
-                return JSONResponse({"detail": "This origin cannot change MEMORA records."}, status_code=403)
-        return await next_call(request)
+        api_request = request.url.path.startswith("/api/")
+        if (api_request and request.method not in {"GET", "HEAD", "OPTIONS"}
+                and request.headers.get("origin") != settings.frontend_origin):
+            return JSONResponse({"detail": "This origin cannot change MEMORA records."}, status_code=403,
+                                headers={"Cache-Control": "no-store"})
+        response = await next_call(request)
+        if api_request:
+            response.headers["Cache-Control"] = "no-store"
+        return response
 
     @app.exception_handler(RequestValidationError)
-    async def validation_error(_request, error):
+    async def validation_error(request, error):
+        if request.url.path.startswith("/api/auth/"):
+            return JSONResponse({"detail": "Enter a valid email and password. New passwords need 12–128 characters."},
+                                status_code=422)
+        if request.url.path.startswith("/api/invitations/"):
+            return JSONResponse({"detail": "Invalid invitation response."}, status_code=422)
         return JSONResponse(
             status_code=422, content={"detail": [
                 {"field": redact(".".join(map(str, item["loc"]))), "message": redact(item["msg"])} for item in error.errors()
             ]},
         )
+
+    if web is not None:
+        @app.exception_handler(SQLAlchemyError)
+        async def database_error(_request, error):
+            logger.error("Hosted database operation failed (%s).", type(error).__name__)
+            return JSONResponse({"detail": "MEMORA database unavailable."}, status_code=503,
+                                headers={"Cache-Control": "no-store"})
 
     def session():
         with Session(engine) as db:
@@ -83,19 +128,20 @@ def create_app(settings=None, *, transport=None):
             raise HTTPException(404, "Project does not exist.")
         return project
 
-    def scoped_project(project: Project = Depends(get_project)):
-        if project.space != client.space:
+    def scoped_project(project: Project = Depends(get_project)) -> ProjectMemory:
+        client = providers.for_project(project)
+        if client is None or project.space != client.space:
             raise HTTPException(409, "No backend credential is configured for this project's space.")
-        return project
+        return ProjectMemory(project, client)
 
-    def connected_project(project: Project = Depends(scoped_project)):
-        client.verify()
-        return project
+    def connected_project(scope: ProjectMemory = Depends(scoped_project)):
+        scope.client.verify()
+        return scope
 
-    def safe_recall(data: Cue, project: Project = Depends(scoped_project)):
+    def safe_recall(data: Cue, scope: ProjectMemory = Depends(scoped_project)):
         reject_sensitive(data.cue)
-        client.verify()
-        return data, project
+        scope.client.verify()
+        return data, scope
 
     def measured(project, mode, operation):
         started = perf_counter()
@@ -114,18 +160,32 @@ def create_app(settings=None, *, transport=None):
                 logger.warning("Could not record MEMORA retrieval timing.")
 
     def project_info(project):
+        client = providers.for_project(project)
         return {
             "id": project.id, "name": project.name, "repository": project.repository, "space": project.space,
             "created_at": project.created_at,
-            "credential_configured": project.space == client.space and client.configured,
+            "credential_configured": client is not None and client.space == project.space and client.configured,
         }
 
     @app.get("/api/health")
     def health():
         return {"status": "ok"}
 
-    @app.get("/api/geniffy/status")
+    @app.get("/api/ready")
+    def readiness():
+        try:
+            with engine.connect() as connection:
+                connection.execute(text("SELECT 1"))
+        except SQLAlchemyError:
+            return JSONResponse({"status": "unavailable"}, status_code=503)
+        return {"status": "ready"}
+
+    @protected.get("/api/geniffy/status")
     def status():
+        client = providers.diagnostic
+        if client is None:
+            return {"space": "", "key_configured": False, "connected": False,
+                    "message": "No default Geniffy provider is configured."}
         data = {"space": client.space, "key_configured": client.configured, "connected": False,
                 "expires_at": settings.key_expires_on, "expiry_source": "operator" if settings.key_expires_on else None}
         try:
@@ -143,11 +203,11 @@ def create_app(settings=None, *, transport=None):
                 data.update(expires_at=parsed.isoformat(), expiry_source="Geniffy")
         return {**data, "connected": True}
 
-    @app.get("/api/projects")
+    @protected.get("/api/projects")
     def projects(db: Session = Depends(session)):
         return [project_info(project) for project in db.scalars(select(Project).order_by(Project.created_at))]
 
-    @app.post("/api/projects", status_code=201)
+    @protected.post("/api/projects", status_code=201)
     def create_project(data: ProjectInput, db: Session = Depends(session)):
         if SECRET.search(data.model_dump_json()):
             raise HTTPException(422, "Remove credentials from project metadata.")
@@ -160,11 +220,11 @@ def create_app(settings=None, *, transport=None):
             raise HTTPException(409, "That project ID or Geniffy space is already registered.") from None
         return project_info(project)
 
-    @app.get("/api/projects/{project_id}")
+    @protected.get("/api/projects/{project_id}")
     def project(project: Project = Depends(get_project)):
         return project_info(project)
 
-    @app.patch("/api/projects/{project_id}")
+    @protected.patch("/api/projects/{project_id}")
     def update_project(data: ProjectMetadata, project: Project = Depends(get_project), db: Session = Depends(session)):
         if SECRET.search(data.model_dump_json()):
             raise HTTPException(422, "Remove credentials from project metadata.")
@@ -173,64 +233,65 @@ def create_app(settings=None, *, transport=None):
         db.commit()
         return project_info(project)
 
-    @app.get("/api/projects/{project_id}/memories")
+    @protected.get("/api/projects/{project_id}/memories")
     def records(
-        project: Project = Depends(connected_project), category: Category | None = None,
+        scope: ProjectMemory = Depends(connected_project), category: Category | None = None,
         agent: str | None = Query(default=None, max_length=200),
         limit: int = Query(default=20, ge=1, le=30), cursor: int = Query(default=0, ge=0),
         view: Literal["full", "summary"] = "full",
     ):
-        return memory.list_records(client, project, summary=view == "summary", kind=category, agent=agent, limit=limit, cursor=cursor)
+        return memory.list_records(scope.client, scope.project, summary=view == "summary", kind=category,
+                                   agent=agent, limit=limit, cursor=cursor)
 
-    @app.post("/api/projects/{project_id}/memories", status_code=201)
-    def submit_record(data: MemoryInput, response: Response, project: Project = Depends(connected_project)):
-        result = memory.submit(client, project, data)
+    @protected.post("/api/projects/{project_id}/memories", status_code=201)
+    def submit_record(data: MemoryInput, response: Response, scope: ProjectMemory = Depends(connected_project)):
+        result = memory.submit(scope.client, scope.project, data)
         if result.get("duplicate"):
             response.status_code = 200
         return result
 
-    @app.get("/api/projects/{project_id}/memories/{memory_id}")
-    def record(memory_id: RecordId, project: Project = Depends(connected_project)):
-        return memory.detail(client, project, memory_id)
+    @protected.get("/api/projects/{project_id}/memories/{memory_id}")
+    def record(memory_id: RecordId, scope: ProjectMemory = Depends(connected_project)):
+        return memory.detail(scope.client, scope.project, memory_id)
 
-    @app.delete("/api/projects/{project_id}/memories/{memory_id}", status_code=204)
-    def delete_record(memory_id: RecordId, project: Project = Depends(connected_project)):
-        memory.delete_source(client, project, memory_id)
+    @protected.delete("/api/projects/{project_id}/memories/{memory_id}", status_code=204)
+    def delete_record(memory_id: RecordId, scope: ProjectMemory = Depends(connected_project)):
+        memory.delete_source(scope.client, scope.project, memory_id)
 
-    @app.get("/api/projects/{project_id}/handoffs")
-    def handoffs(project: Project = Depends(connected_project), cursor: int = Query(default=0, ge=0)):
-        return memory.list_records(client, project, kind=Category.HANDOFF, cursor=cursor, limit=20)
+    @protected.get("/api/projects/{project_id}/handoffs")
+    def handoffs(scope: ProjectMemory = Depends(connected_project), cursor: int = Query(default=0, ge=0)):
+        return memory.list_records(scope.client, scope.project, kind=Category.HANDOFF, cursor=cursor, limit=20)
 
-    @app.post("/api/projects/{project_id}/handoffs", status_code=201)
-    def submit_handoff(data: HandoffInput, response: Response, project: Project = Depends(connected_project)):
-        result = memory.submit(client, project, data)
+    @protected.post("/api/projects/{project_id}/handoffs", status_code=201)
+    def submit_handoff(data: HandoffInput, response: Response, scope: ProjectMemory = Depends(connected_project)):
+        result = memory.submit(scope.client, scope.project, data)
         if result.get("duplicate"):
             response.status_code = 200
         return result
 
-    @app.patch("/api/projects/{project_id}/handoffs/{memory_id}")
-    def update_handoff(memory_id: RecordId, data: HandoffInput, project: Project = Depends(connected_project)):
-        previous = memory.detail(client, project, memory_id, fresh=True)
+    @protected.patch("/api/projects/{project_id}/handoffs/{memory_id}")
+    def update_handoff(memory_id: RecordId, data: HandoffInput, scope: ProjectMemory = Depends(connected_project)):
+        previous = memory.detail(scope.client, scope.project, memory_id, fresh=True)
         if previous.get("type") != Category.HANDOFF:
             raise HTTPException(404, "No handoff exists with that identifier.")
         if previous.get("source_text_unavailable"):
             raise HTTPException(409, "Geniffy no longer returns the structured handoff. It can still be deleted.")
         handoff = data.model_copy(update={"source_agent": previous["source_agent"]})
-        return memory.submit(client, project, handoff, previous=previous)
+        return memory.submit(scope.client, scope.project, handoff, previous=previous)
 
-    @app.post("/api/projects/{project_id}/briefing")
+    @protected.post("/api/projects/{project_id}/briefing")
     def briefing(recall=Depends(safe_recall)):
-        data, project = recall
+        data, (project, client) = recall
         return measured(project, "briefing", lambda: client.request("POST", "/v1/briefing", body={"cue": data.cue}))
 
-    @app.post("/api/projects/{project_id}/search")
+    @protected.post("/api/projects/{project_id}/search")
     def search(recall=Depends(safe_recall)):
-        data, project = recall
+        data, (project, client) = recall
         return measured(project, "search", lambda: client.request("POST", "/v1/search", body={"q": data.cue, "limit": 20}))
 
-    @app.post("/api/projects/{project_id}/dead-ends")
+    @protected.post("/api/projects/{project_id}/dead-ends")
     def dead_ends(recall=Depends(safe_recall)):
-        data, project = recall
+        data, (project, client) = recall
 
         def lookup():
             with ThreadPoolExecutor(max_workers=2) as pool:
@@ -242,69 +303,69 @@ def create_app(settings=None, *, transport=None):
 
         return measured(project, "dead ends", lookup)
 
-    @app.post("/api/projects/{project_id}/context")
+    @protected.post("/api/projects/{project_id}/context")
     def context(recall=Depends(safe_recall)):
-        data, project = recall
+        data, (project, client) = recall
         return measured(project, "context", lambda: client.request("POST", "/v1/context", body={"question": data.cue}))
 
-    @app.get("/api/projects/{project_id}/workflows/{kind}")
+    @protected.get("/api/projects/{project_id}/workflows/{kind}")
     def workflow_records(kind: WorkflowKind, cursor: int = Query(default=0, ge=0),
-                         project: Project = Depends(connected_project)):
-        return memory.list_records(client, project, workflow=kind, cursor=cursor)
+                         scope: ProjectMemory = Depends(connected_project)):
+        return memory.list_records(scope.client, scope.project, workflow=kind, cursor=cursor)
 
-    @app.post("/api/projects/{project_id}/workflows", status_code=201)
-    def submit_workflow(data: WorkflowInput, response: Response, project: Project = Depends(connected_project)):
+    @protected.post("/api/projects/{project_id}/workflows", status_code=201)
+    def submit_workflow(data: WorkflowInput, response: Response, scope: ProjectMemory = Depends(connected_project)):
         record, workflow = as_memory(data)
-        result = memory.submit(client, project, record, workflow=workflow)
+        result = memory.submit(scope.client, scope.project, record, workflow=workflow)
         if result.get("duplicate"):
             response.status_code = 200
         return result
 
-    @app.post("/api/projects/{project_id}/workflows/{kind}/recall")
+    @protected.post("/api/projects/{project_id}/workflows/{kind}/recall")
     def workflow_recall(kind: WorkflowKind, recall=Depends(safe_recall)):
-        data, project = recall
+        data, (project, client) = recall
         return measured(project, kind, lambda: client.request("POST", "/v1/context", body={
             "question": data.cue, "labels": {"memora_workflow": kind}, "with_sources": True,
         }))
 
-    @app.get("/api/projects/{project_id}/facts")
-    def facts(project: Project = Depends(connected_project), cursor: int = Query(default=0, ge=0)):
-        return client.read("/v1/memories", params={"limit": 20, "cursor": cursor})
+    @protected.get("/api/projects/{project_id}/facts")
+    def facts(scope: ProjectMemory = Depends(connected_project), cursor: int = Query(default=0, ge=0)):
+        return scope.client.read("/v1/memories", params={"limit": 20, "cursor": cursor})
 
-    @app.get("/api/projects/{project_id}/facts/{fact_id}")
-    def fact(fact_id: FactId, project: Project = Depends(connected_project)):
-        return client.read(f"/v1/memories/{fact_id}")
+    @protected.get("/api/projects/{project_id}/facts/{fact_id}")
+    def fact(fact_id: FactId, scope: ProjectMemory = Depends(connected_project)):
+        return scope.client.read(f"/v1/memories/{fact_id}")
 
-    @app.patch("/api/projects/{project_id}/facts/{fact_id}")
-    def correct(fact_id: FactId, data: Correction, project: Project = Depends(connected_project)):
+    @protected.patch("/api/projects/{project_id}/facts/{fact_id}")
+    def correct(fact_id: FactId, data: Correction, scope: ProjectMemory = Depends(connected_project)):
         if SECRET.search(data.text):
             raise HTTPException(422, "Remove credentials from the correction.")
-        result = client.request("PATCH", f"/v1/memories/{fact_id}", body={"text": data.text})
-        client.invalidate_memory(redact_sources=True)
+        result = scope.client.request("PATCH", f"/v1/memories/{fact_id}", body={"text": data.text})
+        scope.client.invalidate_memory(redact_sources=True)
         return result
 
-    @app.delete("/api/projects/{project_id}/facts/{fact_id}", status_code=204)
-    def forget(fact_id: FactId, project: Project = Depends(connected_project)):
+    @protected.delete("/api/projects/{project_id}/facts/{fact_id}", status_code=204)
+    def forget(fact_id: FactId, scope: ProjectMemory = Depends(connected_project)):
         try:
-            client.request("DELETE", f"/v1/memories/{fact_id}")
+            scope.client.request("DELETE", f"/v1/memories/{fact_id}")
         except HTTPException as exc:
             if exc.status_code != 404:
                 raise
-        client.invalidate_memory(redact_sources=True)
+        scope.client.invalidate_memory(redact_sources=True)
 
-    @app.get("/api/projects/{project_id}/review")
-    def review(project: Project = Depends(connected_project)):
-        return client.read("/v1/review", ttl=0)
+    @protected.get("/api/projects/{project_id}/review")
+    def review(scope: ProjectMemory = Depends(connected_project)):
+        return scope.client.read("/v1/review", ttl=0)
 
-    @app.get("/api/projects/{project_id}/review/decided")
-    def reviewed_findings(project: Project = Depends(connected_project)):
-        return client.read("/v1/findings", params={"status": "decided", "limit": 40}, ttl=0)
+    @protected.get("/api/projects/{project_id}/review/decided")
+    def reviewed_findings(scope: ProjectMemory = Depends(connected_project)):
+        return scope.client.read("/v1/findings", params={"status": "decided", "limit": 40}, ttl=0)
 
-    @app.get("/api/projects/{project_id}/activity")
-    def activity(project: Project = Depends(connected_project)):
-        return client.read("/v1/sessions", params={"limit": 10}, ttl=20)
+    @protected.get("/api/projects/{project_id}/activity")
+    def activity(scope: ProjectMemory = Depends(connected_project)):
+        return scope.client.read("/v1/sessions", params={"limit": 10}, ttl=20)
 
-    @app.get("/api/projects/{project_id}/retrievals")
+    @protected.get("/api/projects/{project_id}/retrievals")
     def retrievals(project: Project = Depends(get_project), db: Session = Depends(session)):
         rows = db.scalars(select(Retrieval).where(Retrieval.project_id == project.id)
                           .order_by(Retrieval.id.desc()).limit(30)).all()
@@ -315,17 +376,17 @@ def create_app(settings=None, *, transport=None):
                      "created_at": row.created_at} for row in rows
                 ]}
 
-    @app.get("/api/projects/{project_id}/analytics")
-    def analytics(project: Project = Depends(connected_project)):
-        return {"categories": memory.category_counts(client, project), "source": "Geniffy structured sources"}
+    @protected.get("/api/projects/{project_id}/analytics")
+    def analytics(scope: ProjectMemory = Depends(connected_project)):
+        return {"categories": memory.category_counts(scope.client, scope.project), "source": "Geniffy structured sources"}
 
-    @app.get("/api/projects/{project_id}/benchmarks")
+    @protected.get("/api/projects/{project_id}/benchmarks")
     def benchmarks(project: Project = Depends(get_project), db: Session = Depends(session)):
         query = select(Benchmark).where(Benchmark.project_id == project.id).order_by(Benchmark.created_at.desc())
         return [{"measurement_source": "manual", **row.measurements, "id": row.id, "created_at": row.created_at}
                 for row in db.scalars(query)]
 
-    @app.post("/api/projects/{project_id}/benchmarks", status_code=201)
+    @protected.post("/api/projects/{project_id}/benchmarks", status_code=201)
     def add_benchmark(data: BenchmarkInput, project: Project = Depends(get_project), db: Session = Depends(session)):
         if SECRET.search(data.model_dump_json()):
             raise HTTPException(422, "Remove credentials from benchmark measurements.")
@@ -341,6 +402,13 @@ def create_app(settings=None, *, transport=None):
             raise HTTPException(409, "This trial already has a measurement for that condition.") from None
         return dict(result, id=row.id, measurement_source="manual")
 
+    app.include_router(auth.router())
+    app.include_router(workspace_router(session, auth.current_user))
+    app.include_router(workspace_members_router(session, auth.current_user, settings, delivery, auth.rate_limit))
+    app.include_router(workspace_project_router(session, auth.current_user, PendingGeniffyProvisioner()))
+    app.include_router(protected)
+    if web is not None:
+        app.mount("/", web, name="web")
     return app
 
 

@@ -10,6 +10,19 @@ export interface QueryPolicy {
   expireMs: number;
 }
 
+export interface QueryAccess {
+  userId: string;
+  workspaceId?: string;
+  authorizationVersion: string;
+}
+
+export function queryScope(projectId: string | null, space: string | null, access?: QueryAccess) {
+  // Use non-secret identifiers. The access fields are empty in the local prototype.
+  return JSON.stringify([
+    access?.userId ?? null, access?.workspaceId ?? null, access?.authorizationVersion ?? null, projectId, space,
+  ]);
+}
+
 type Loader = () => Promise<unknown>;
 type Listener = () => void;
 const pending: QueryState<never> = { loading: true };
@@ -50,6 +63,15 @@ export class QueryCache {
   private entries = new Map<string, Entry>();
 
   constructor(private now = Date.now, private capacity = 256) {}
+
+  clear() {
+    const entries = [...this.entries.values()];
+    this.entries.clear();
+    for (const entry of entries) {
+      this.reset(entry);
+      this.publish(entry, pending);
+    }
+  }
 
   entry(path: string | null, scope: string, policy = defaultPolicy): Entry | undefined {
     if (!path) return;
@@ -97,9 +119,20 @@ export class QueryCache {
       this.publish(entry, { data: result, loading: false });
     }, (error: unknown) => {
       if (entry.generation !== generation) return;
-      if (error instanceof ApiError && [401, 403].includes(error.status)) this.clearAuthorization(entry.scope);
+      const workspaceQuery = /^\/workspaces(?:\/|$)/.test(entry.path);
+      const workspaceDenied = workspaceQuery && error instanceof ApiError && [401, 403, 404].includes(error.status);
+      if (!workspaceQuery && error instanceof ApiError && [401, 403].includes(error.status)) {
+        this.clearAuthorization(entry.scope);
+      }
+      if (workspaceDenied) {
+        entry.updatedAt = null;
+        if (/^\/workspaces\/[^/]+$/.test(entry.path)) {
+          this.invalidate((path, scope) => scope === entry.scope && path.startsWith(`${entry.path}/`),
+            () => undefined, false);
+        }
+      }
       this.publish(entry, {
-        data: entry.state.data, loading: false,
+        data: workspaceDenied ? undefined : entry.state.data, loading: false,
         error: error instanceof Error ? error.message : 'The request failed.',
       });
     }).finally(() => {

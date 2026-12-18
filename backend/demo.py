@@ -8,12 +8,12 @@ from uuid import uuid4
 from fastapi import HTTPException
 
 from .app import memory
-from .app.config import Settings
+from .app.config import DEMO_PROJECT_ID, DEMO_PROJECT_NAME, Settings
 from .app.geniffy import Geniffy
 from .app.models import HandoffInput, MemoryInput
 
 
-PROJECT = SimpleNamespace(id="memora", name="MEMORA")
+PROJECT = SimpleNamespace(id=DEMO_PROJECT_ID, name=DEMO_PROJECT_NAME)
 SETTING = "MEMORA_DEMO_ASSET_DIR"
 EVIDENCE = "python -m pytest demo/test_asset_app.py -q"
 
@@ -75,6 +75,9 @@ def read(client, run, ids):
 
 
 def main(args):
+    settings = Settings.load()
+    if settings.profile != "demo":
+        sys.exit("The live fixture requires MEMORA_PROFILE=demo.")
     if not args:
         run = uuid4().hex[:12]
         print(f"Live demo run {run}.", flush=True)
@@ -83,7 +86,6 @@ def main(args):
         subprocess.run([*command, "read", run, *json.loads(writer.stdout)], check=True)
         return
     phase, run, *ids = args
-    settings = Settings.load()
     client = Geniffy(settings.key.get_secret_value(), settings.space)
     client.client.timeout = 60
     try:
@@ -95,7 +97,7 @@ def main(args):
         else:
             raise ValueError("Use backend.demo or supply one writer/reader run.")
     finally:
-        client.client.close()
+        client.close()
 
 
 if __name__ == "__main__":

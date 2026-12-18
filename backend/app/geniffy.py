@@ -1,6 +1,7 @@
 import re
 from threading import Lock
 from time import monotonic
+from urllib.parse import urlsplit
 
 import httpx
 from fastapi import HTTPException
@@ -23,6 +24,12 @@ def reject_sensitive(value):
         raise HTTPException(422, "Remove credentials or secrets before sending this request.")
 
 
+def safe_request_id(value):
+    if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,100}", value) and not SENSITIVE.search(value):
+        return value
+    return None
+
+
 def redact(data):
     if isinstance(data, str):
         return SENSITIVE.sub("[redacted]", data)
@@ -34,7 +41,7 @@ def redact(data):
 
 
 class Geniffy:
-    def __init__(self, key: str, space: str, transport=None):
+    def __init__(self, key: str, space: str, transport=None, *, strict_space=False, on_auth_failure=None):
         self.configured = bool(key)
         self.space = space
         self.client = httpx.Client(
@@ -45,6 +52,11 @@ class Geniffy:
         self.scope_lock = Lock()
         self.submission_lock = Lock()
         self.reads = ReadCache()
+        self.strict_space = strict_space
+        self.on_auth_failure = on_auth_failure
+
+    def close(self):
+        self.client.close()
 
     def read(self, path, *, params=None, ttl=15):
         query = tuple(sorted(httpx.QueryParams(params).multi_items()))
@@ -68,12 +80,17 @@ class Geniffy:
                 return
             identity = self.request("GET", "/v1/me")
             if identity.get("limited") is not True:
-                self.scope_until = 0.0
+                self._clear_authorization()
                 raise HTTPException(403, "MEMORA requires a key limited to its project space.")
             self.scope_until = monotonic() + 60
             return identity
 
     def request(self, method, path, *, params=None, body=None):
+        if self.strict_space:
+            url = urlsplit(path)
+            if (not re.fullmatch(r"/v1/[A-Za-z0-9_/-]+", path) or "//" in path or url.query
+                    or "space" in httpx.QueryParams(params) or isinstance(body, dict) and "space" in body):
+                raise HTTPException(422, "Use the workspace project's assigned provider space.")
         reject_sensitive(params)
         reject_sensitive(body)
         if not self.configured:
@@ -92,8 +109,7 @@ class Geniffy:
             }
             status = response.status_code
             if status in {401, 403}:
-                self.scope_until = 0.0
-                self.reads.invalidate(lambda _: True)
+                self._clear_authorization()
             code = status if status in messages else 502
             trace = response.headers.get("X-Request-ID", "")
             suffix = f" Request ID {trace}." if re.fullmatch(r"[a-zA-Z0-9_-]{1,100}", trace) and not SECRET.search(trace) else ""
@@ -107,3 +123,9 @@ class Geniffy:
         if not isinstance(payload, dict):
             raise HTTPException(502, "Geniffy returned an unexpected response.")
         return redact(payload)
+
+    def _clear_authorization(self):
+        self.scope_until = 0.0
+        self.reads.invalidate(lambda _: True)
+        if self.on_auth_failure is not None:
+            self.on_auth_failure(self)

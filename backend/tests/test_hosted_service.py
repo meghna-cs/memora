@@ -1,0 +1,192 @@
+from urllib.parse import urlsplit
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+from pydantic import SecretStr, ValidationError
+from sqlalchemy.exc import OperationalError
+from sqlalchemy.orm import Session
+
+from backend.app import main
+from backend.app import config as app_config
+from backend.app.config import Settings
+from backend.app.database import create_database_engine, initialize_database
+from backend.app.invitation_delivery import InvitationDelivery
+from backend.app.models import Project
+from test_migrations import upgrade
+
+ORIGIN = "https://memora.example.com"
+HOSTED_DB = "postgresql://database.example.com/memora?sslmode=verify-full"
+
+
+def test_hosted_settings_refuse_unsafe_database_and_demo_config(tmp_path):
+    config = {"profile": "service", "frontend_origin": ORIGIN, "database_url": HOSTED_DB, "web_dist": tmp_path}
+    assert Settings(**config).web_dist == tmp_path
+    for override in ({"database_url": "sqlite:///:memory:"}, {"database_url": HOSTED_DB.split("?")[0]},
+                     {"frontend_origin": "http://localhost:5173"}, {"profile": "demo"}, {"key": "fixture"}):
+        with pytest.raises(ValidationError):
+            Settings(**{**config, **override})
+
+
+def test_hosted_environment_without_database_fails_without_reading_dotenv(tmp_path, monkeypatch):
+    monkeypatch.setenv("MEMORA_LOAD_DOTENV", "0")
+    monkeypatch.setenv("MEMORA_WEB_DIST", str(tmp_path))
+    monkeypatch.setenv("MEMORA_PROFILE", "service")
+    monkeypatch.setenv("FRONTEND_ORIGIN", ORIGIN)
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+
+    def unexpected(_path):
+        pytest.fail("Hosted startup must not read .env.")
+
+    monkeypatch.setattr(app_config, "dotenv_values", unexpected)
+    with pytest.raises(ValidationError, match="PostgreSQL with sslmode=verify-full"):
+        Settings.load()
+
+
+def test_hosted_startup_requires_current_revision(tmp_path):
+    engine = create_database_engine(f"sqlite:///{(tmp_path / 'hosted-revision.db').as_posix()}")
+    upgrade(engine, "0006_provider_provisioning")
+    with pytest.raises(RuntimeError, match="current MEMORA Alembic revision"):
+        initialize_database(engine, require_revision=True)
+    upgrade(engine)
+    initialize_database(engine, require_revision=True)
+    engine.dispose()
+
+
+@pytest.fixture
+def hosted_api(tmp_path, monkeypatch):
+    root = tmp_path / "web"
+    root.mkdir()
+    (root / "index.html").write_text('<html><div id="root">shell</div></html>', encoding="utf-8")
+    (root / "assets").mkdir()
+    (root / "assets" / "index.js").write_text('console.log("fixture")', encoding="utf-8")
+    engine = create_database_engine(f"sqlite:///{(tmp_path / 'hosted.db').as_posix()}")
+    upgrade(engine)
+    monkeypatch.setattr(main, "create_database_engine", lambda _: engine)
+    config = Settings(profile="service", frontend_origin=ORIGIN, database_url=HOSTED_DB, web_dist=root)
+    return config, engine
+
+
+@pytest.fixture
+def hosted_client(hosted_api):
+    config, engine = hosted_api
+    with TestClient(main.create_app(config), base_url=ORIGIN) as client:
+        yield client, engine
+
+
+def signup(client, email):
+    credentials = {"email": email, "password": "hosted-test-password"}
+    assert client.post("/api/auth/register", json=credentials).status_code == 202
+    response = client.post("/api/auth/login", json=credentials)
+    assert response.status_code == 200
+    return response
+
+
+def test_hosted_spa_and_https_session_share_origin(hosted_client):
+    client, engine = hosted_client
+    with Session(engine) as db:
+        assert db.get(Project, "memora") is None
+    assert client.get("/").status_code == 200
+    navigation = {"Accept": "text/html"}
+    for path in ("/signup", "/login", "/app/workspaces/one/projects/two", "/invitations/accept"):
+        page = client.get(path, headers=navigation)
+        assert page.status_code == 200 and "shell" in page.text, path
+        assert page.headers["Referrer-Policy"] == "no-referrer"
+    assert client.get("/assets/index.js").status_code == 200
+    for path in ("/api/missing", "/api", "/assets/missing.js", "/openapi.json"):
+        assert client.get(path, headers=navigation).status_code == 404
+    assert client.get("/api/workspaces").status_code == 401
+    credentials = {"email": "hosted@example.com", "password": "hosted-test-password"}
+    assert client.post("/api/auth/register", json=credentials).status_code == 403
+    assert client.post("/api/auth/register", json=credentials, headers={"Origin": ORIGIN}).status_code == 202
+    login = client.post("/api/auth/login", json=credentials, headers={"Origin": ORIGIN})
+    cookie = login.headers["Set-Cookie"].lower()
+    assert cookie.startswith("__host-memora_session=")
+    assert all(flag in cookie for flag in ["secure", "httponly", "samesite=lax", "path=/"])
+    assert "domain=" not in cookie
+    assert login.headers["Cache-Control"] == "no-store"
+    assert client.post("/api/workspaces", json={"name": "Hosted workspace"}, headers={"Origin": ORIGIN}).status_code == 201
+    assert client.get("/api/projects/memora").status_code == 403
+    assert client.get("/api/geniffy/status").status_code == 403
+    workspace = client.get("/api/workspaces").json()[0]["id"]
+    assert client.post(f"/api/workspaces/{workspace}/invitations", headers={"Origin": ORIGIN},
+                       json={"email": "recipient@example.com", "role": "member"}).status_code == 503
+
+
+def test_hosted_origin_and_cookie_preflight(hosted_client):
+    client, _ = hosted_client
+    headers = {"Access-Control-Request-Method": "POST", "Access-Control-Request-Headers": "Content-Type"}
+    allowed = client.options("/api/auth/login", headers={**headers, "Origin": ORIGIN})
+    assert allowed.status_code == 200
+    assert allowed.headers["Access-Control-Allow-Origin"] == ORIGIN
+    assert allowed.headers["Access-Control-Allow-Credentials"] == "true"
+    foreign = "https://untrusted.example.com"
+    rejected = client.options("/api/auth/login", headers={**headers, "Origin": foreign})
+    assert rejected.status_code == 400 and "Access-Control-Allow-Origin" not in rejected.headers
+    rejected = client.post("/api/auth/login", headers={"Origin": foreign}, json={})
+    assert rejected.status_code == 403 and "Access-Control-Allow-Origin" not in rejected.headers
+    assert client.get("/api/health", headers={"Host": "untrusted.example.com"}).status_code == 400
+
+
+def test_health_checks_database_without_exposing_failure(hosted_client, monkeypatch):
+    client, engine = hosted_client
+    assert client.get("/api/ready").json() == {"status": "ready"}
+
+    def unavailable():
+        raise OperationalError("SELECT 1", {}, RuntimeError("fixture-private-message"))
+
+    monkeypatch.setattr(engine, "connect", unavailable)
+    assert client.get("/api/health").status_code == 200
+    readiness = client.get("/api/ready")
+    assert readiness.status_code == 503
+    assert readiness.json() == {"status": "unavailable"}
+    assert readiness.headers["Cache-Control"] == "no-store"
+
+
+def test_hosted_invitation_email_keeps_link_out_of_api_and_joins_real_workspace(hosted_api):
+    config, _ = hosted_api
+    config = Settings(**config.model_dump(exclude={"invitation_from", "resend_api_key"}),
+                      invitation_from="invitations@example.com", resend_api_key="re_sending_fixture")
+    messages = []
+
+    def submit(request):
+        import json
+
+        assert str(request.url) == "https://api.resend.com/emails"
+        assert request.headers["Authorization"] == "Bearer re_sending_fixture"
+        assert request.headers["Idempotency-Key"].startswith("memora-invite-")
+        messages.append(json.loads(request.content))
+        return httpx.Response(200, json={"id": "email-fixture"})
+
+    transport = httpx.MockTransport(submit)
+    with TestClient(main.create_app(config, invitation_transport=transport), base_url=ORIGIN,
+                    headers={"Origin": ORIGIN}) as client:
+        signup(client, "owner@example.com")
+        workspace = client.post("/api/workspaces", json={"name": "Hosted"}).json()["id"]
+        endpoint = f"/api/workspaces/{workspace}/invitations"
+        created = client.post(endpoint, json={"email": "collaborator@example.com", "role": "member"})
+        assert created.status_code == 201 and created.json()["delivery_status"] == "submitted"
+        assert messages[0]["to"] == ["collaborator@example.com"]
+        link = next(line for line in messages[0]["text"].splitlines() if line.startswith("https://"))
+        assert urlsplit(link).path == "/invitations/accept" and not urlsplit(link).query
+        token = urlsplit(link).fragment.removeprefix("token=")
+        assert token and token not in created.text and token not in client.get(endpoint).text
+        assert "development_link" not in created.json()
+        client.post("/api/auth/logout")
+        signup(client, "collaborator@example.com")
+        assert client.post("/api/invitations/accept", json={"token": token}).status_code == 200
+        assert client.get(f"/api/workspaces/{workspace}").json()["role"] == "member"
+
+
+def test_delivery_failure_does_not_log_sensitive_provider_body(caplog):
+    def submit(_request):
+        return httpx.Response(503, text="fixture-secret-from-provider-body")
+
+    sender = InvitationDelivery("invitations@example.com", SecretStr("re_sending_fixture"),
+                                transport=httpx.MockTransport(submit))
+    try:
+        assert sender.send("one", "recipient@example.com", f"{ORIGIN}/invitations/accept#token=fixture-token") == "unconfirmed"
+    finally:
+        sender.close()
+    assert "could not be confirmed" in caplog.text
+    assert "fixture-secret-from-provider-body" not in caplog.text and "fixture-token" not in caplog.text

@@ -8,14 +8,14 @@ from tempfile import TemporaryDirectory
 from time import perf_counter
 from uuid import uuid4
 
-from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
 from demo.asset_app import read_artifact
 
-from .app.config import ROOT, Settings
+from .app.config import DEMO_PROJECT_ID, ROOT, Settings
+from .app.database import create_database_engine, initialize_database
 from .app.geniffy import Geniffy
-from .app.models import Base, Benchmark, Project
+from .app.models import Benchmark
 from .demo import SETTING
 
 
@@ -30,7 +30,7 @@ def trial(condition, run):
                 "question": f"Which environment variable fixes demo artifact resolution {run}?",
             })
         finally:
-            service.client.close()
+            service.close()
         if SETTING.casefold() not in str(fetched.get("context", "")).casefold():
             raise RuntimeError("The memory-on condition did not retrieve the expected setting.")
     candidates = [None, Path("public"), ROOT / "demo" / "assets"]
@@ -65,21 +65,23 @@ def trial(condition, run):
 
 
 def main(run):
+    settings = Settings.load()
+    if settings.profile != "demo":
+        sys.exit("The local fixture benchmark requires MEMORA_PROFILE=demo.")
     trial_id = f"asset-{uuid4().hex[:10]}"
     measurements = []
     for condition in ("off", "on"):
         output = subprocess.check_output([sys.executable, "-m", "backend.benchmark", run, condition], text=True)
         measurements.append(dict(json.loads(output), trial=trial_id))
-    settings = Settings.load()
-    engine = create_engine(settings.database_url)
-    Base.metadata.create_all(engine)
-    with Session(engine) as db:
-        if db.get(Project, "memora") is None:
-            db.add(Project(id="memora", name="MEMORA", repository="", space=settings.space))
-        db.add_all([Benchmark(project_id="memora", trial=trial_id, condition=row["condition"], measurements=row)
-                    for row in measurements])
-        db.commit()
-    engine.dispose()
+    engine = create_database_engine(settings.database_url)
+    try:
+        initialize_database(engine, demo_space=settings.space, bootstrap=False)
+        with Session(engine) as db:
+            db.add_all([Benchmark(project_id=DEMO_PROJECT_ID, trial=trial_id, condition=row["condition"], measurements=row)
+                        for row in measurements])
+            db.commit()
+    finally:
+        engine.dispose()
     print(json.dumps(measurements, indent=2))
 
 

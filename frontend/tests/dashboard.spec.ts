@@ -6,6 +6,7 @@ test('offline navigation, empty data, filters, validation and request errors', a
   let waitForRecords = true;
   await page.route('**/api/**', async (route) => {
     const path = new URL(route.request().url()).pathname;
+    if (path === '/api/auth/me') return route.fulfill({ json: { id: 'demo-owner', email: 'owner@example.com', demo_access: true } });
     if (path.endsWith('/geniffy/status')) return route.fulfill({ json: { connected: false, key_configured: false } });
     if (path.endsWith('/api/projects')) return route.fulfill({ json: [
       { id: 'memora', name: 'MEMORA', space: 'team_nova', repository: '', credential_configured: true },
@@ -15,7 +16,7 @@ test('offline navigation, empty data, filters, validation and request errors', a
     if (path.endsWith('/memories') && waitForRecords) await release;
     return route.fulfill({ json: { items: [], total: 0, categories: {} } });
   });
-  await page.goto('/');
+  await page.goto('/app');
   await expect(page.getByRole('heading', { name: 'Overview' })).toBeVisible();
   await expect(page.getByRole('status', { name: 'Loading section' }).first()).toBeVisible();
   waitForRecords = false;
@@ -44,6 +45,7 @@ test('deleting a source removes it from cached Overview before the refresh retur
   const blocked = new Promise<void>((resolve) => { release = resolve; });
   await page.route('**/api/**', async (route) => {
     const path = new URL(route.request().url()).pathname;
+    if (path === '/api/auth/me') return route.fulfill({ json: { id: 'demo-owner', email: 'owner@example.com', demo_access: true } });
     if (path === '/api/projects') return route.fulfill({ json: [{ id: 'memora', name: 'MEMORA', space: 'team_nova' }] });
     if (path.endsWith('/geniffy/status')) return route.fulfill({ json: { connected: false } });
     if (path.endsWith('/memories/discarded')) {
@@ -61,7 +63,7 @@ test('deleting a source removes it from cached Overview before the refresh retur
     return route.fulfill({ json: { items: [], total: 0, categories: {} } });
   });
   try {
-    await page.goto('/');
+    await page.goto('/app');
     await page.getByRole('link', { name: /Discarded source/ }).click();
     await page.getByRole('button', { name: 'Delete Geniffy source' }).click();
     await page.getByRole('button', { name: 'Confirm source deletion' }).click();
@@ -83,6 +85,7 @@ test('mobile workspace, project dialog, workflow submission, and safe deletion',
   };
   await page.route('**/api/**', async (route) => {
     const path = new URL(route.request().url()).pathname;
+    if (path === '/api/auth/me') return route.fulfill({ json: { id: 'demo-owner', email: 'owner@example.com', demo_access: true } });
     const method = route.request().method();
     if (path.endsWith('/geniffy/status')) return route.fulfill({ json: { space: 'team_nova', connected: false } });
     if (path.endsWith('/api/projects') && method === 'GET') return route.fulfill({ json: [
@@ -94,7 +97,7 @@ test('mobile workspace, project dialog, workflow submission, and safe deletion',
     if (path.endsWith('/memories/source1')) return route.fulfill({ json: record });
     return route.fulfill({ json: { items: [], total: 0 } });
   });
-  await page.goto('/');
+  await page.goto('/app');
   await expect(page.getByRole('heading', { name: 'Overview' })).toBeVisible();
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
   await page.screenshot({ path: info.outputPath('mobile-overview.png'), fullPage: true });
@@ -129,7 +132,7 @@ test('mobile workspace, project dialog, workflow submission, and safe deletion',
     await page.getByRole('link', { name: title }).click();
     await expect(page.getByRole('heading', { name: title })).toBeVisible();
   }
-  await page.goto('/memory/source1');
+  await page.goto('/app/memory/source1');
   await page.getByRole('button', { name: 'Delete Geniffy source' }).click();
   await page.getByRole('dialog').getByRole('button', { name: 'Cancel' }).click();
   await expect(page.getByRole('heading', { name: record.title })).toBeVisible();
@@ -149,6 +152,7 @@ test('handoff continuation, fact correction, review and benchmark controls', asy
   };
   await page.route('**/api/**', async (route) => {
     const path = new URL(route.request().url()).pathname;
+    if (path === '/api/auth/me') return route.fulfill({ json: { id: 'demo-owner', email: 'owner@example.com', demo_access: true } });
     if (path.endsWith('/api/projects')) return route.fulfill({ json: [
       { id: 'memora', name: 'MEMORA', space: 'team_nova', repository: '', credential_configured: true },
     ] });
@@ -161,7 +165,7 @@ test('handoff continuation, fact correction, review and benchmark controls', asy
     if (path.endsWith('/benchmarks')) return route.fulfill({ json: [] });
     return route.fulfill({ json: { items: [], total: 0 } });
   });
-  await page.goto('/memory/handoff1');
+  await page.goto('/app/memory/handoff1');
   await expect(page.getByText('Unassigned')).toBeVisible();
   await page.getByRole('button', { name: 'Update handoff' }).click();
   await page.getByLabel('Receiving agent').fill('Agent B');
@@ -169,7 +173,7 @@ test('handoff continuation, fact correction, review and benchmark controls', asy
   const update = page.waitForRequest((request) => request.method() === 'PATCH' && request.url().endsWith('/handoffs/handoff1'));
   await page.getByRole('button', { name: 'Save handoff' }).click();
   expect((await update).postDataJSON().receiving_agent).toBe('Agent B');
-  await page.goto('/facts/42');
+  await page.goto('/app/facts/42');
   await expect(page.getByText('Prior fact', { exact: false })).toBeVisible();
   await page.getByLabel('Corrected statement').fill('Corrected test fact');
   const correction = page.waitForRequest((request) => request.method() === 'PATCH' && request.url().endsWith('/facts/42'));
@@ -196,8 +200,13 @@ test('handoff continuation, fact correction, review and benchmark controls', asy
 
 test('live dashboard displays the Geniffy-backed demo record and completed handoff', async ({ page }, info) => {
   const run = process.env.MEMORA_LIVE_UI;
-  test.skip(!run, 'Set MEMORA_LIVE_UI to a completed live demo run ID.');
-  await page.goto('/');
+  const email = process.env.MEMORA_LIVE_EMAIL;
+  const password = process.env.MEMORA_LIVE_PASSWORD;
+  test.skip(!run || !email || !password, 'Supply a completed live demo run ID and a demo owner account.');
+  await page.goto('/app');
+  await page.getByLabel('Email').fill(email!);
+  await page.getByLabel('Password', { exact: true }).fill(password!);
+  await page.getByRole('button', { name: 'Log in' }).click();
   await expect(page.getByText('Geniffy connected', { exact: true })).toBeVisible();
   await expect(page.getByRole('link', { name: /Demo artifact resolution/ }).first()).toBeVisible();
   await page.screenshot({ path: info.outputPath('desktop-overview.png'), fullPage: true });

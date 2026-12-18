@@ -1,8 +1,20 @@
 import { expect, test } from '@playwright/test';
-import { ApiError, QueryCache } from '../src/query-cache';
+import { ApiError, QueryCache, queryScope } from '../src/query-cache';
 
 const path = '/projects/memora/memories';
-const scope = '["memora","team_nova"]';
+const scope = queryScope('memora', 'team_nova');
+
+test('a shared project URL cannot reuse another access context’s response', async () => {
+  const cache = new QueryCache();
+  const access = { userId: 'member-a', workspaceId: 'workspace-a', authorizationVersion: '1' };
+  const entry = cache.entry(path, queryScope('memora', 'team_nova', access))!;
+  await cache.ensure(entry, async () => ['restricted']);
+  for (const update of [{ userId: 'member-b' }, { workspaceId: 'workspace-b' }, { authorizationVersion: '2' }]) {
+    const other = cache.entry(path, queryScope('memora', 'team_nova', { ...access, ...update }));
+    expect(cache.snapshot(other).data).toBeUndefined();
+  }
+  expect(cache.snapshot(entry).data).toEqual(['restricted']);
+});
 
 test('equivalent URLs share an in-flight read and fresh response', async () => {
   const cache = new QueryCache();
@@ -38,8 +50,8 @@ test('stale data survives background refresh failure until expiry', async () => 
 test('invalidation removes deleted items before rereading and ignores an outdated response', async () => {
   const cache = new QueryCache();
   const row = cache.entry(path, scope)!;
-  const other = cache.entry(path, '["memora","other_space"]')!;
-  const otherProject = cache.entry(path, '["other","team_nova"]')!;
+  const other = cache.entry(path, queryScope('memora', 'other_space'))!;
+  const otherProject = cache.entry(path, queryScope('other', 'team_nova'))!;
   await cache.ensure(row, async () => [1, 2]);
   await cache.ensure(other, async () => [3]);
   await cache.ensure(otherProject, async () => [4]);
@@ -66,4 +78,23 @@ test('confirmed authorization failure clears only protected data', async () => {
   expect(cache.snapshot(row)).toEqual({ loading: false, error: 'Denied', data: undefined });
   expect(cache.snapshot(related).data).toBeUndefined();
   expect(cache.snapshot(local).data).toEqual(['loaded']);
+});
+
+test('membership loss clears cached roster and projects for the affected workspace only', async () => {
+  const cache = new QueryCache();
+  const workspace = cache.entry('/workspaces/first', scope)!;
+  const members = cache.entry('/workspaces/first/members', scope)!;
+  const projects = cache.entry('/workspaces/first/projects', scope)!;
+  const unrelated = cache.entry('/workspaces/second/members', scope)!;
+  for (const entry of [workspace, members, projects, unrelated]) await cache.ensure(entry, async () => ['loaded']);
+  let finish!: (data: string[]) => void;
+  const deferred = new Promise<string[]>((resolve) => { finish = resolve; });
+  const olderProjectRead = cache.ensure(projects, () => deferred, true);
+  await cache.ensure(workspace, async () => { throw new ApiError('Workspace not found.', 404); }, true);
+  finish(['obsolete']);
+  await olderProjectRead;
+  expect(cache.snapshot(workspace)).toEqual({ loading: false, error: 'Workspace not found.', data: undefined });
+  expect(cache.snapshot(members).data).toBeUndefined();
+  expect(cache.snapshot(projects).data).toBeUndefined();
+  expect(cache.snapshot(unrelated).data).toEqual(['loaded']);
 });

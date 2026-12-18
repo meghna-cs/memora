@@ -4,6 +4,7 @@ import { Link, Navigate, useParams } from 'react-router-dom';
 import { send, useApi } from './api';
 import type { NativeResult, Records } from './api';
 import { ActionResult, Dialog, Feedback, Heading, NativeList, Panel, RecordList, lines, useAction, values } from './components';
+import { dashboardPath } from './routes';
 
 type Field = { key: string; label: string; lines?: boolean; options?: string[] };
 const studio = {
@@ -29,12 +30,12 @@ type Kind = keyof typeof studio;
 
 export function WorkflowStudio({ base }: { base: string }) {
   const { kind } = useParams();
-  if (kind && !Object.hasOwn(studio, kind)) return <Navigate to="/workflows" replace />;
+  if (kind && !Object.hasOwn(studio, kind)) return <Navigate to={dashboardPath('/workflows')} replace />;
   return <>
     {!kind && <Heading title="Workflow Studio" subtitle="Capture evidence in a format that fits the engineering decision." />}
     <nav className="studio-nav" aria-label="Engineering workflows">{(Object.keys(studio) as Kind[]).map((key) => {
       const { icon: Icon, title, description } = studio[key];
-      return <Link key={key} to={`/workflows/${key}`} aria-current={key === kind ? 'page' : undefined}>
+      return <Link key={key} to={dashboardPath(`/workflows/${key}`)} aria-current={key === kind ? 'page' : undefined}>
         <Icon size={18} /><strong>{title}</strong>{!kind && <span>{description}</span>}
       </Link>;
     })}</nav>

@@ -1,0 +1,17 @@
+.env
+.env.*
+.git
+.agents
+.codex
+.aws
+.venv
+**/__pycache__
+**/node_modules
+**/dist
+**/.pytest_cache
+**/test-results
+**/playwright-report
+**/*.db
+**/*.db-*
+**/*.sqlite*
+**/*.log

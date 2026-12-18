@@ -4,6 +4,7 @@ import { Plus, Search, ArrowRight, GitPullRequest } from 'lucide-react';
 import { categories, date, label, send, useApi } from './api';
 import type { Handoff, NativeResult, RecordItem, Records } from './api';
 import { ActionResult, Dialog, Feedback, Heading, NativeList, Panel, RecordList, StatusTag, lines, useAction, values } from './components';
+import { dashboardPath } from './routes';
 
 export function Explorer({ base }: { base: string }) {
   const [route] = useSearchParams();
@@ -39,7 +40,7 @@ export function Explorer({ base }: { base: string }) {
       <div className="actions tabs">
         <button className="button" aria-pressed={mode === 'records'} onClick={() => { setMode('records'); setCursor(0); }}>Structured records</button>
         <button className="button" aria-pressed={mode === 'learned'} onClick={() => { setMode('learned'); setCursor(0); }}>Learned facts</button>
-        <Link to="/review">Review Queue</Link>
+        <Link to={dashboardPath('/review')}>Review Queue</Link>
       </div>
       {mode === 'records' ? <>
         <div className="category-strip" aria-label="Memory categories">{([
@@ -137,7 +138,7 @@ export function Handoffs({ base }: { base: string }) {
     <Panel title="Shared handoffs"><Feedback {...handoffs} />
       {handoffs.data?.items.length === 0 && <Feedback empty="No handoffs have been recorded for this project." />}
       <ul className="handoff-rows">{handoffs.data?.items.map((item) => <li key={item.id}>
-        <Link to={`/handoffs/${item.id}`}><GitPullRequest size={18} /><div><strong>{item.title}</strong>
+        <Link to={dashboardPath(`/handoffs/${item.id}`)}><GitPullRequest size={18} /><div><strong>{item.title}</strong>
           <p>{item.source_agent} <ArrowRight size={12} /> {item.handoff?.receiving_agent || 'Unassigned'}</p>
           <small>{item.handoff?.next_steps[0] || item.handoff?.completed.at(-1) || 'Open task details'}</small></div>
           <StatusTag value={item.handoff?.status} /></Link>
@@ -211,7 +212,7 @@ export function MemoryDetail({ base }: { base: string }) {
       <dl className="kv"><dt>Geniffy source</dt><dd>{item.id}</dd><dt>Learning status</dt><dd>{label(item.learning_status)}</dd>
         <dt>Review</dt><dd>Engineering source note</dd><dt>Source session</dt><dd>{item.source_session || 'Unavailable'}</dd>
         <dt>Reference</dt><dd>{item.source_reference || 'Unavailable'}</dd><dt>Confidence</dt><dd>{item.confidence ?? 'Unavailable'}</dd></dl>
-      <div className="actions">{item.related_memories?.map((ref) => <Link key={ref} to={`/memory/${ref}`}>{ref}</Link>)}</div>
+      <div className="actions">{item.related_memories?.map((ref) => <Link key={ref} to={dashboardPath(`/memory/${ref}`)}>{ref}</Link>)}</div>
       {item.attributions && <ul className="records">{item.attributions.map((source, index) => <li className="native-row" key={index}>
         <strong>{source.source_agent}</strong><span className="muted">{[source.source_session, source.source_reference].filter(Boolean).join(' · ')}</span>
         {source.evidence && <p>{source.evidence}</p>}
@@ -222,7 +223,7 @@ export function MemoryDetail({ base }: { base: string }) {
       <p>Geniffy will remove this source and knowledge learned solely from it.</p>
       <div className="actions"><button className="button" onClick={() => setRemove(false)}>Cancel</button>
         <button className="button danger" disabled={action.pending} onClick={() => void action.run(async () => {
-          await send(path, 'DELETE'); navigate(item.handoff ? '/handoffs' : '/memory');
+          await send(path, 'DELETE'); navigate(dashboardPath(item.handoff ? '/handoffs' : '/memory'));
         })}>Confirm source deletion</button></div><ActionResult {...action} />
     </Dialog>}
     {item.handoff && editHandoff && <Dialog title="Update handoff" close={() => setEditHandoff(false)}>
@@ -254,7 +255,7 @@ export function FactDetail({ base }: { base: string }) {
     {remove && <Dialog title="Forget learned fact?" close={() => setRemove(false)}>
       <p>Geniffy will remove this learned fact. Its source is managed separately.</p>
       <div className="actions"><button className="button" onClick={() => setRemove(false)}>Cancel</button>
-        <button className="button danger" disabled={action.pending} onClick={() => void action.run(async () => { await send(path, 'DELETE'); navigate('/memory'); })}>Confirm forget</button></div>
+        <button className="button danger" disabled={action.pending} onClick={() => void action.run(async () => { await send(path, 'DELETE'); navigate(dashboardPath('/memory')); })}>Confirm forget</button></div>
       <ActionResult {...action} />
     </Dialog>}
   </>;

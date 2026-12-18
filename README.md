@@ -2,6 +2,8 @@
 
 MEMORA gives software teams and their coding agents a shared engineering memory. Before investigating an error, an agent can look up approaches the team already ruled out, find a verified fix, and pick up an unfinished handoff. MEMORA was built for Studio1 Buildathon Path 2. Team nova shares the `team_nova` Geniffy space.
 
+For hosted setup, the [deployment guide](docs/deployment.md) covers the same-origin web service, managed PostgreSQL, and invitation email. The hosted workspace app starts without Vault or Geniffy credentials.
+
 ## Get started from a fresh clone
 
 Install Git, Python 3.12 or later, and Node.js 22.9 or later with npm. The project has also been tested with Python 3.11.9 on Windows.
@@ -53,11 +55,13 @@ In the first terminal, start FastAPI using the command for your platform.
 
 ```powershell
 # Windows PowerShell
+.\.venv\Scripts\python.exe -m alembic upgrade head
 .\.venv\Scripts\python.exe -m uvicorn backend.app.main:app --host 127.0.0.1 --port 8000
 ```
 
 ```sh
 # macOS and Linux
+.venv/bin/python -m alembic upgrade head
 .venv/bin/python -m uvicorn backend.app.main:app --host 127.0.0.1 --port 8000
 ```
 
@@ -67,7 +71,9 @@ In a second terminal, start Vite.
 npm --prefix frontend run dev
 ```
 
-Open the [dashboard](http://localhost:5173). In **Settings**, select **Check connection** and confirm that the expected Geniffy space shows **Connected**. For backend diagnostics, open the [health endpoint](http://127.0.0.1:8000/api/health) or [interactive API reference](http://127.0.0.1:8000/docs).
+Open the [homepage](http://localhost:5173), [create an account](http://localhost:5173/signup), and sign in. Use [Workspaces](http://localhost:5173/app/workspaces) to create or open a workspace. The existing Geniffy-backed demo stays separate and requires an operator-assigned `MEMORA_DEMO_OWNER_ID`. Follow the [local setup and demo assignment steps](docs/setup.md). For diagnostics, use the [health endpoint](http://127.0.0.1:8000/api/health) or [interactive API reference](http://127.0.0.1:8000/docs).
+
+`npm --prefix frontend run build` produces the public pages and authenticated app. Vite preview serves static assets and does not proxy `/api`. Use the loopback Vite development server for a full local session. The deployment image serves the built frontend and API from one HTTPS origin. [Deployment guide](docs/deployment.md)
 
 ### 4. Verify or demo the integration
 

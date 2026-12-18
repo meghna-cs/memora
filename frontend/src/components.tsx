@@ -4,6 +4,7 @@ import { AlertTriangle, ArrowUpRight, Database, X } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import { date, label } from './api';
 import type { NativeItem, RecordItem } from './api';
+import { dashboardPath } from './routes';
 
 export function Panel({ title, children, action }: { title: string; children: ReactNode; action?: ReactNode }) {
   return <section className="panel"><header className="panel-head"><h2>{title}</h2>{action}</header>{children}</section>;
@@ -50,7 +51,7 @@ export function StatusTag({ value }: { value?: string }) {
 export function RecordList({ items }: { items: RecordItem[] }) {
   if (!items.length) return <Feedback empty="No engineering records match this view." />;
   return <ul className="records">{items.map((item) =>
-    <li key={item.id}><Link to={`/memory/${item.id}`}><div>
+    <li key={item.id}><Link to={dashboardPath(`/memory/${item.id}`)}><div>
       <span className={`tag ${item.type === 'FAILED_APPROACH' ? 'amber' : item.type === 'VERIFIED_FIX' ? 'mint' : ''}`}>{label(item.type)}</span>
       <strong>{item.title}</strong>{(item.handoff || item.summary) && <span className="muted">{item.handoff ? label(item.handoff.status) : item.summary}</span>}
     </div><div className="record-meta"><span>{item.source_agent}</span><time>{date(item.created_at)}</time>
@@ -66,7 +67,7 @@ export function NativeList({ items, empty, factLinks = false }: { items: NativeI
     const heading = item.title || item.subject || item.statement || item.text || item.line || item.summary || item.tool || `Geniffy item ${item.id ?? index + 1}`;
     const factId = String(item.id ?? '');
     return <li key={factId || index} className="native-row">
-      {factLinks && /^\d+$/.test(factId) ? <Link to={`/facts/${factId}`}><strong>{heading}</strong><ArrowUpRight size={15} /></Link> : <strong>{heading}</strong>}
+      {factLinks && /^\d+$/.test(factId) ? <Link to={dashboardPath(`/facts/${factId}`)}><strong>{heading}</strong><ArrowUpRight size={15} /></Link> : <strong>{heading}</strong>}
       {item.text && item.text !== heading && <p>{item.text}</p>}
       {item.card && <pre className="output">{item.card}</pre>}
       {(item.kind || item.status) && <span className="tag">{label(item.status || item.kind)}</span>}

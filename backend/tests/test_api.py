@@ -2,14 +2,16 @@ import json
 
 import httpx
 import pytest
-from fastapi.testclient import TestClient
+from sqlalchemy import create_engine
 
 from backend.app.config import Settings
-from backend.app.main import create_app
+from backend.app.database import initialize_database
+from backend.app.geniffy import Geniffy
+from backend.app.providers import ProjectProviders
 
 
 @pytest.fixture
-def api():
+def api(demo_client):
     sources = {}
     captured = []
 
@@ -53,8 +55,8 @@ def api():
             return httpx.Response(204)
         raise AssertionError(f"Unexpected path {path}")
 
-    with TestClient(create_app(Settings(key="unit-test-key", database_url="sqlite:///:memory:"),
-                               transport=httpx.MockTransport(geniffy))) as test_client:
+    with demo_client(Settings(key="unit-test-key", database_url="sqlite:///:memory:"),
+                     transport=httpx.MockTransport(geniffy)) as test_client:
         yield test_client, captured
 
 
@@ -91,9 +93,79 @@ def test_project_isolation(api):
     assert client.patch("/api/projects/other", json={"name": "Other repo", "repository": "org/repo"}).json()["space"] == "other-team"
     assert client.patch("/api/projects/other", json={"name": "Bad", "space": "team_nova"}).status_code == 422
     assert client.get("/api/projects/other/memories").status_code == 409
+    assert client.get("/api/projects/other/facts/42").status_code == 409
+    assert client.delete("/api/projects/other/memories/source123").status_code == 409
+    assert client.post("/api/projects/other/context", json={"cue": "Find our build notes"}).status_code == 409
     assert client.get("/api/projects/missing/memories").status_code == 404
     assert client.get("/api/projects/INVALID/memories").status_code == 422
     assert not captured
+
+
+def test_missing_demo_credential_never_reaches_geniffy(demo_client):
+    def unexpected_request(_request):
+        pytest.fail("A missing credential must fail before contacting Geniffy")
+
+    with demo_client(Settings(database_url="sqlite:///:memory:"), transport=httpx.MockTransport(unexpected_request)) as client:
+        project = client.get(BASE).json()
+        assert project["space"] == "team_nova" and project["credential_configured"] is False
+        health = client.get("/api/geniffy/status").json()
+        assert health["connected"] is False and health["key_configured"] is False
+        assert client.get(f"{BASE}/memories").status_code == 503
+        assert client.post(f"{BASE}/memories", json=MEMORY).status_code == 503
+        assert client.post(f"{BASE}/briefing", json={"cue": "Continue the build"}).status_code == 503
+
+
+def test_broad_key_is_rejected_before_any_memory_access(demo_client):
+    def upstream(request):
+        assert request.url.path == "/v1/me"
+        return httpx.Response(200, json={"limited": False})
+
+    settings = Settings(key="test-broad-key", database_url="sqlite:///:memory:")
+    with demo_client(settings, transport=httpx.MockTransport(upstream)) as client:
+        assert client.get(f"{BASE}/facts").status_code == 403
+        assert client.post(f"{BASE}/memories", json=MEMORY).status_code == 403
+        assert client.get("/api/geniffy/status").json()["auth_failed"] is True
+
+
+def test_project_providers_isolate_fact_reads_and_correction(tmp_path, demo_client):
+    requests = []
+
+    def provider(space):
+        statement = space
+
+        def upstream(request):
+            nonlocal statement
+            assert request.headers["X-Geniffy-Space"] == space
+            assert request.headers["Authorization"] == f"Bearer test-{space}"
+            requests.append((space, request.method, request.url.path))
+            if request.url.path == "/v1/me":
+                return httpx.Response(200, json={"limited": True})
+            assert request.url.path == "/v1/memories/42"
+            if request.method == "PATCH":
+                statement = json.loads(request.content)["text"]
+            return httpx.Response(200, json={"id": 42, "text": statement})
+
+        return Geniffy(f"test-{space}", space, httpx.MockTransport(upstream))
+
+    path = f"sqlite:///{(tmp_path / 'service.db').as_posix()}"
+    engine = create_engine(path)
+    initialize_database(engine, demo_space="team_nova")
+    engine.dispose()
+    registry = ProjectProviders(provider("alpha_space"), provider("beta_space"))
+    with demo_client(Settings(key="old-demo-key", database_url=path), providers=registry) as client:
+        assert client.get("/api/geniffy/status").json()["key_configured"] is False
+        assert client.get(f"{BASE}/facts/42").status_code == 409
+        assert not requests
+        for project in ("alpha", "beta"):
+            result = client.post("/api/projects", json={"id": project, "name": project, "space": f"{project}_space"})
+            assert result.status_code == 201 and result.json()["credential_configured"]
+        alpha, beta = (f"/api/projects/{project}/facts/42" for project in ("alpha", "beta"))
+        assert client.get(alpha).json()["text"] == "alpha_space"
+        assert client.get(beta).json()["text"] == "beta_space"
+        assert client.patch(alpha, json={"text": "Corrected alpha observation"}).status_code == 200
+        assert client.get(alpha).json()["text"] == "Corrected alpha observation"
+        assert client.get(beta).json()["text"] == "beta_space"
+    assert requests.count(("beta_space", "GET", "/v1/memories/42")) == 1
 
 
 def test_handoff_update(api):
