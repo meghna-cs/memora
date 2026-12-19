@@ -21,7 +21,7 @@ from . import memory
 from .auth import Authentication
 from .feature_workflows import WorkflowInput, as_memory
 from .config import PROJECT_PATTERN, Settings
-from .database import create_database_engine, initialize_database
+from .database import DatabaseSchemaError, create_database_engine, initialize_database, log_database_failure
 from .geniffy import Geniffy, SECRET, redact, reject_sensitive
 from .models import (
     Benchmark, BenchmarkInput, Category, Correction, Cue, HandoffInput, MemoryInput, Project, ProjectInput,
@@ -65,7 +65,7 @@ def create_app(settings=None, *, transport=None, providers: ProjectProviders | N
             try:
                 initialize_database(engine, demo_space=settings.space if demo else None,
                                     bootstrap=isinstance(engine.pool, StaticPool), require_revision=web is not None)
-            except SQLAlchemyError:
+            except (SQLAlchemyError, DatabaseSchemaError):
                 if web is None:
                     raise
                 raise RuntimeError("The hosted MEMORA database is unavailable during startup.") from None
@@ -114,7 +114,7 @@ def create_app(settings=None, *, transport=None, providers: ProjectProviders | N
     if web is not None:
         @app.exception_handler(SQLAlchemyError)
         async def database_error(_request, error):
-            logger.error("Hosted database operation failed (%s).", type(error).__name__)
+            log_database_failure(error, phase="request", stage="database_operation")
             return JSONResponse({"detail": "MEMORA database unavailable."}, status_code=503,
                                 headers={"Cache-Control": "no-store"})
 
@@ -173,10 +173,14 @@ def create_app(settings=None, *, transport=None, providers: ProjectProviders | N
 
     @app.get("/api/ready")
     def readiness():
+        stage = "connect"
         try:
             with engine.connect() as connection:
+                stage = "probe"
                 connection.execute(text("SELECT 1"))
-        except SQLAlchemyError:
+        except SQLAlchemyError as error:
+            if web is not None:
+                log_database_failure(error, phase="readiness", stage=stage)
             return JSONResponse({"status": "unavailable"}, status_code=503)
         return {"status": "ready"}
 

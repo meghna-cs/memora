@@ -1,13 +1,86 @@
+import logging
+
 from alembic.config import Config
 from alembic.script import ScriptDirectory
 from sqlalchemy import create_engine, event, inspect, text
 from sqlalchemy.engine import make_url
-from sqlalchemy.exc import ArgumentError, NoSuchModuleError
+from sqlalchemy.exc import ArgumentError, DBAPIError, NoSuchModuleError, SQLAlchemyError
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
 
 from .config import DEMO_PROJECT_ID, DEMO_PROJECT_NAME, ROOT
 from .models import Base, Project
+
+
+logger = logging.getLogger(__name__)
+SQLSTATE_CATEGORIES = {
+    "28P01": "authentication_failed",
+    "28000": "authentication_failed",
+    "42501": "insufficient_privilege",
+    "3D000": "database_not_found",
+    "3F000": "schema_not_found",
+    "42P01": "table_not_found",
+    "53300": "connection_limit",
+    "57P03": "database_starting",
+    "08001": "connection_failed",
+    "08003": "connection_failed",
+    "08006": "connection_failed",
+}
+# libpq connection failures often have no SQLSTATE. These fragments select a
+# fixed category. Neither the matched text nor the original message is logged.
+DRIVER_HINTS = {
+    "tls_ca_unavailable": ("root certificate file", "could not load ssl root certificate",
+                           "could not load system root certificates"),
+    "tls_hostname_mismatch": ("does not match host name", "does not match hostname"),
+    "tls_certificate_verification_failed": ("certificate verify failed", "certificate verification failed"),
+    "tls_required": ("server does not support ssl", "ssl is required", "ssl connection is required"),
+    "authentication_failed": ("password authentication failed", "no password supplied",
+                              "authentication failed", "no pg_hba.conf entry",
+                              "channel binding required", "role does not exist"),
+    "dns_resolution_failed": ("could not translate host name", "name or service not known",
+                             "temporary failure in name resolution"),
+    "connection_timeout": ("timeout expired", "connection timed out", "connection timeout"),
+    "connection_refused": ("connection refused",),
+}
+ERROR_TYPES = {
+    "DatabaseError", "DataError", "InterfaceError", "InternalError", "IntegrityError",
+    "NotSupportedError", "OperationalError", "ProgrammingError", "TimeoutError", "DBAPIError",
+    "InvalidPassword", "InvalidAuthorizationSpecification", "InsufficientPrivilege",
+    "InvalidCatalogName", "InvalidSchemaName", "UndefinedTable", "TooManyConnections",
+    "CannotConnectNow", "ConnectionException", "ConnectionFailure", "SqlclientUnableToEstablishSqlconnection",
+}
+
+
+class DatabaseSchemaError(RuntimeError):
+    def __init__(self, category, message):
+        super().__init__(message)
+        self.category = category
+
+
+def log_database_failure(error, *, phase, stage):
+    driver = error.orig if isinstance(error, DBAPIError) else None
+    state = getattr(driver, "sqlstate", None)
+    if not isinstance(state, str) or state not in SQLSTATE_CATEGORIES:
+        state = None
+    error_type = type(error).__name__
+    driver_type = type(driver).__name__
+    category = SQLSTATE_CATEGORIES.get(state, "unclassified")
+    if isinstance(error, DatabaseSchemaError):
+        category = error.category if error.category in {"schema_missing", "revision_mismatch"} else "unclassified"
+        error_type = "DatabaseSchemaError"
+    elif driver is not None and (state is None or category == "connection_failed"):
+        message = str(driver).casefold()
+        category = next((kind for kind, hints in DRIVER_HINTS.items() if any(hint in message for hint in hints)),
+                        category)
+    elif error_type == "TimeoutError":
+        category = "connection_pool_timeout"
+    logger.error(
+        "event=database_failure phase=%s stage=%s category=%s exception_type=%s driver_exception_type=%s sqlstate=%s",
+        phase, stage, category,
+        error_type if error_type in ERROR_TYPES or error_type == "DatabaseSchemaError" else "other",
+        driver_type if driver_type in ERROR_TYPES else "other" if driver is not None else "none",
+        state or "none",
+    )
 
 
 def enable_sqlite_foreign_keys(connection, _record):
@@ -64,15 +137,27 @@ def initialize_database(engine, *, demo_space=None, bootstrap=True, require_revi
     if demo_space is not None and bootstrap:
         Base.metadata.create_all(engine)
     else:
-        tables = set(inspect(engine).get_table_names())
-        if not Base.metadata.tables.keys() <= tables:
-            raise RuntimeError("The MEMORA database schema must be initialized with 'alembic upgrade head' before startup.")
-        if require_revision:
-            scripts = ScriptDirectory.from_config(Config(str(ROOT / "alembic.ini")))
+        stage = "connect"
+        try:
             with engine.connect() as connection:
-                revisions = set(connection.scalars(text("SELECT version_num FROM alembic_version"))) if "alembic_version" in tables else set()
-            if revisions != set(scripts.get_heads()):
-                raise RuntimeError("Apply the current MEMORA Alembic revision before starting the hosted service.")
+                stage = "schema_inspection"
+                tables = set(inspect(connection).get_table_names())
+                if not Base.metadata.tables.keys() <= tables:
+                    raise DatabaseSchemaError(
+                        "schema_missing", "The MEMORA database schema must be initialized with 'alembic upgrade head' before startup.",
+                    )
+                if require_revision:
+                    stage = "revision_check"
+                    scripts = ScriptDirectory.from_config(Config(str(ROOT / "alembic.ini")))
+                    revisions = set(connection.scalars(text("SELECT version_num FROM alembic_version"))) if "alembic_version" in tables else set()
+                    if revisions != set(scripts.get_heads()):
+                        raise DatabaseSchemaError(
+                            "revision_mismatch", "Apply the current MEMORA Alembic revision before starting the hosted service.",
+                        )
+        except (SQLAlchemyError, DatabaseSchemaError) as error:
+            if require_revision:
+                log_database_failure(error, phase="startup", stage=stage)
+            raise
     if demo_space is None:
         return
 

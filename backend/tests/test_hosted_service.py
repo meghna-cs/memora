@@ -4,6 +4,7 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 from pydantic import SecretStr, ValidationError
+from sqlalchemy import event
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
@@ -55,11 +56,12 @@ def test_hosted_environment_without_database_fails_without_reading_dotenv(tmp_pa
         Settings.load()
 
 
-def test_hosted_startup_requires_current_revision(tmp_path):
+def test_hosted_startup_requires_current_revision(tmp_path, caplog):
     engine = create_database_engine(f"sqlite:///{(tmp_path / 'hosted-revision.db').as_posix()}")
     upgrade(engine, "0006_provider_provisioning")
     with pytest.raises(RuntimeError, match="current MEMORA Alembic revision"):
         initialize_database(engine, require_revision=True)
+    assert "phase=startup stage=revision_check category=revision_mismatch" in caplog.text
     upgrade(engine)
     initialize_database(engine, require_revision=True)
     engine.dispose()
@@ -140,7 +142,7 @@ def test_hosted_origin_and_cookie_preflight(hosted_client):
     assert client.get("/api/health", headers={"Host": "untrusted.example.com"}).status_code == 400
 
 
-def test_health_checks_database_without_exposing_failure(hosted_client, monkeypatch):
+def test_health_checks_database_without_exposing_failure(hosted_client, monkeypatch, caplog):
     client, engine = hosted_client
     assert client.get("/api/ready").json() == {"status": "ready"}
 
@@ -153,6 +155,47 @@ def test_health_checks_database_without_exposing_failure(hosted_client, monkeypa
     assert readiness.status_code == 503
     assert readiness.json() == {"status": "unavailable"}
     assert readiness.headers["Cache-Control"] == "no-store"
+    assert "event=database_failure phase=readiness stage=connect" in caplog.text
+    assert "fixture-private-message" not in caplog.text
+
+
+def test_hosted_startup_logs_tls_category_and_suppresses_sensitive_cause(hosted_api, monkeypatch, caplog):
+    config, engine = hosted_api
+    private_values = ("postgresql://user:private-db-password@private-db.test/db", "gnf_live_private_key",
+                      "Bearer private-access-token", "private-root-file")
+
+    def unavailable():
+        raise OperationalError("private query text", {"secret": "private-bound-value"}, RuntimeError(
+            f'root certificate file "{private_values[3]}" does not exist: {" ".join(private_values)}'
+        ))
+
+    monkeypatch.setattr(engine, "connect", unavailable)
+    with pytest.raises(RuntimeError, match=r"^The hosted MEMORA database is unavailable during startup\.$") as error:
+        with TestClient(main.create_app(config), base_url=ORIGIN):
+            pass
+    assert error.value.__cause__ is None and error.value.__suppress_context__
+    assert "phase=startup stage=connect category=tls_ca_unavailable exception_type=OperationalError" in caplog.text
+    assert all(value not in caplog.text for value in (*private_values, "private query text", "private-bound-value"))
+    assert all(record.exc_info is None for record in caplog.records)
+
+
+def test_hosted_startup_distinguishes_revision_permission_from_missing_revision(hosted_api, caplog):
+    config, engine = hosted_api
+
+    class InsufficientPrivilege(Exception):
+        sqlstate = "42501"
+
+    def deny_revision(_conn, _cursor, statement, _params, _context, _many):
+        if "SELECT version_num" in statement:
+            raise OperationalError(statement, {}, InsufficientPrivilege("permission denied: private-role-name"))
+
+    event.listen(engine, "before_cursor_execute", deny_revision)
+    with pytest.raises(RuntimeError, match="unavailable during startup"):
+        with TestClient(main.create_app(config), base_url=ORIGIN):
+            pass
+    assert "phase=startup stage=revision_check category=insufficient_privilege" in caplog.text
+    assert "driver_exception_type=InsufficientPrivilege sqlstate=42501" in caplog.text
+    assert "private-role-name" not in caplog.text
 
 
 def test_hosted_invitation_email_keeps_link_out_of_api_and_joins_real_workspace(hosted_api):

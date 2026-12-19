@@ -2,6 +2,7 @@ import pytest
 from pydantic import ValidationError
 from sqlalchemy import inspect
 from sqlalchemy.dialects import postgresql
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
 from sqlalchemy.schema import CreateTable
@@ -9,6 +10,24 @@ from sqlalchemy.schema import CreateTable
 from backend.app import config, database
 from backend.app.config import Settings
 from backend.app.models import Benchmark, Project
+
+
+@pytest.mark.parametrize(("state", "message", "category"), [
+    ("28P01", "private-driver-text", "authentication_failed"),
+    (None, "password authentication failed for user private-driver-text", "authentication_failed"),
+    (None, "SSL error: certificate verify failed: private-driver-text", "tls_certificate_verification_failed"),
+    ("08006", "server certificate does not match host name private-driver-text", "tls_hostname_mismatch"),
+    (None, "could not translate host name private-driver-text", "dns_resolution_failed"),
+    ("ZZ999", "private-driver-text", "unclassified"),
+])
+def test_database_diagnostic_classifies_without_logging_driver_contents(state, message, category, caplog):
+    class DriverError(Exception):
+        sqlstate = state
+
+    database.log_database_failure(OperationalError("private-sql", {"password": "private-parameter"},
+                                                   DriverError(message)), phase="startup", stage="connect")
+    assert f"category={category}" in caplog.text
+    assert not any(value in caplog.text for value in ("private-driver-text", "private-sql", "private-parameter", "ZZ999"))
 
 
 def test_default_demo_profile_and_environment_precedence(monkeypatch):
