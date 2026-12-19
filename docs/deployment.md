@@ -65,6 +65,8 @@ The container disables Uvicorn access logs. Use platform metrics and sanitized e
 
 If startup reports database unavailability, look for the preceding `event=database_failure` log. The `stage` distinguishes connection establishment, schema inspection and revision lookup. The category, allowlisted exception types and recognized SQLSTATE are safe to share. For `tls_ca_unavailable`, check `PGSSLROOTCERT` and any URL override. For `tls_hostname_mismatch`, check the exact Neon hostname from Connect. For `tls_certificate_verification_failed`, check the trusted CA bundle without changing `sslmode=verify-full`. For `authentication_failed`, check the database user and password privately. `insufficient_privilege` at `revision_check` points to schema usage or the runtime role's access to `alembic_version`. `schema_missing` or `revision_mismatch` means to confirm the target database, search path and applied revision before considering a migration. Readiness still reports only its generic status to clients. [libpq connection options](https://www.postgresql.org/docs/17/libpq-connect.html)
 
+If startup completes but Render reports an unhealthy service, keep the health check on `/api/ready`. Render sends internal HTTP requests after TLS termination and needs a successful response within five seconds. A `host_rejected` readiness log means to align `FRONTEND_ORIGIN` with the Host Render uses for the check. That is the service's `onrender.com` hostname when no custom domain is verified, or one of its verified custom domains otherwise. A `deadline_exceeded` entry identifies whether waiting for the database connection or the query used up MEMORA's three-second response budget. Database errors retain the safe `event=database_failure phase=readiness` details. [Render health checks](https://render.com/docs/health-checks)
+
 ## Local Docker smoke with the hosted TLS checks
 
 For Windows Docker Desktop, run this from the repository root after `memora-pilot` and `postgres:16` are available locally:
@@ -76,6 +78,8 @@ For Windows Docker Desktop, run this from the repository root after `memora-pilo
 The script contains the exact Docker commands. It uses `--pull=never`, a new internal Docker network, a temporary certificate volume, and a PostgreSQL data tmpfs. The PostgreSQL host name is `memora-smoke-pg`, which is also in the server certificate. The test client verifies it with `sslmode=verify-full`; PostgreSQL requires a disposable matching client certificate for TCP. Uvicorn serves HTTPS on `127.0.0.1:8443` inside the web container, and the probe trusts the temporary CA for that request. The script publishes no ports, installs no trust roots, and uses no host environment file. It removes its own containers, network, and certificate volume at exit.
 
 The smoke test runs `alembic upgrade head` only against its disposable database, then checks HTTPS, database readiness, a frontend deep link, and a built asset. Use the regular Docker command and platform TLS for Render. The test's Uvicorn TLS arguments are only needed to exercise HTTPS directly in the isolated network.
+
+Run `.\scripts\smoke-hosted-docker.ps1 -RenderProbe` to test Render's internal HTTP layout on port 10000. This mode uses the cached image's Docker command, mounts the current backend source read-only, retains verified PostgreSQL TLS and tests both an accepted and rejected probe Host.
 
 ## Deferred provisioning and credential storage
 

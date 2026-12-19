@@ -1,4 +1,5 @@
 from contextlib import asynccontextmanager
+import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from time import perf_counter
@@ -40,6 +41,7 @@ RecordId = Annotated[str, Path(pattern=r"^[a-zA-Z0-9_-]{1,100}$")]
 FactId = Annotated[int, Path(gt=0)]
 WorkflowKind = Literal["architecture", "repo", "review", "incident"]
 logger = logging.getLogger(__name__)
+READINESS_TIMEOUT_SECONDS = 3.0
 
 
 def create_app(settings=None, *, transport=None, providers: ProjectProviders | None = None, invitation_transport=None):
@@ -94,6 +96,8 @@ def create_app(settings=None, *, transport=None, providers: ProjectProviders | N
             return JSONResponse({"detail": "This origin cannot change MEMORA records."}, status_code=403,
                                 headers={"Cache-Control": "no-store"})
         response = await next_call(request)
+        if web is not None and request.method == "GET" and request.url.path == "/api/ready" and response.status_code == 400:
+            logger.warning("event=readiness_failure stage=middleware category=host_rejected status=400")
         if api_request:
             response.headers["Cache-Control"] = "no-store"
         return response
@@ -168,21 +172,42 @@ def create_app(settings=None, *, transport=None, providers: ProjectProviders | N
         }
 
     @app.get("/api/health")
-    def health():
+    async def health():
         return {"status": "ok"}
 
-    @app.get("/api/ready")
-    def readiness():
-        stage = "connect"
+    readiness_probe = None
+    readiness_stage = "queued"
+
+    def probe_database():
+        nonlocal readiness_stage
+        readiness_stage = "connect"
         try:
             with engine.connect() as connection:
-                stage = "probe"
+                readiness_stage = "probe"
                 connection.execute(text("SELECT 1"))
-        except SQLAlchemyError as error:
+        except Exception as error:
             if web is not None:
-                log_database_failure(error, phase="readiness", stage=stage)
-            return JSONResponse({"status": "unavailable"}, status_code=503)
-        return {"status": "ready"}
+                log_database_failure(error, phase="readiness", stage=readiness_stage)
+            return False
+        return True
+
+    @app.get("/api/ready")
+    async def readiness():
+        nonlocal readiness_probe, readiness_stage
+        # Keep one in-flight check per process. The HTTP deadline does not
+        # cancel synchronous driver work or start additional pool checkouts.
+        if readiness_probe is None or readiness_probe.done():
+            readiness_stage = "queued"
+            readiness_probe = asyncio.get_running_loop().run_in_executor(None, probe_database)
+        probe = readiness_probe
+        done, _ = await asyncio.wait({probe}, timeout=READINESS_TIMEOUT_SECONDS)
+        if not done:
+            if web is not None:
+                logger.warning("event=readiness_failure stage=%s category=deadline_exceeded status=503 timeout_ms=%s",
+                               readiness_stage, round(READINESS_TIMEOUT_SECONDS * 1000))
+        elif probe.result():
+            return {"status": "ready"}
+        return JSONResponse({"status": "unavailable"}, status_code=503)
 
     @protected.get("/api/geniffy/status")
     def status():

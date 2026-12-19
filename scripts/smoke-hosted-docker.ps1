@@ -1,4 +1,6 @@
 # Run from a Windows Docker Desktop workstation with both images cached locally.
+param([switch]$RenderProbe)
+
 $ErrorActionPreference = 'Stop'
 $run = 'memora-tls-smoke-' + [guid]::NewGuid().ToString('N').Substring(0, 10)
 $network = "$run-net"
@@ -12,6 +14,10 @@ $dsn = 'postgresql://memora_smoke@memora-smoke-pg/memora_smoke?sslmode=verify-fu
 $environment = @('-e', 'MEMORA_LOAD_DOTENV=0', '-e', 'MEMORA_PROFILE=service',
     '-e', 'MEMORA_WEB_DIST=/app/web', '-e', 'FRONTEND_ORIGIN=https://127.0.0.1:8443',
     '-e', "DATABASE_URL=$dsn")
+$webEnvironment = $environment
+if ($RenderProbe) {
+    $webEnvironment = $environment -replace 'FRONTEND_ORIGIN=https://127.0.0.1:8443', 'FRONTEND_ORIGIN=https://memora-smoke.test'
+}
 
 function Invoke-SmokeDocker {
     docker @dockerArgs @args
@@ -72,29 +78,43 @@ chown 10001 "$t/web.key" "$t/client.key"
     # A connection with the temporary client certificate must be encrypted.
     Invoke-SmokeDocker run --rm --pull=never --network $network --mount "$mount,readonly" @environment memora-pilot python -m alembic upgrade head
     Invoke-SmokeDocker run --rm --pull=never --network $network --mount "$mount,readonly" @environment memora-pilot python -m alembic current
-    Invoke-SmokeDocker run -d --pull=never --name $web --network $network --mount "$mount,readonly" @environment `
-        memora-pilot uvicorn backend.app.main:app --host 127.0.0.1 --port 8443 `
-        --ssl-certfile /smoke-tls/web.crt --ssl-keyfile /smoke-tls/web.key --no-access-log | Out-Null
+    if ($RenderProbe) {
+        $appSource = Join-Path (Split-Path -Parent $PSScriptRoot) 'backend/app'
+        Invoke-SmokeDocker run -d --pull=never --name $web --network $network --mount "$mount,readonly" `
+            --mount "type=bind,source=$appSource,target=/app/backend/app,readonly" `
+            @webEnvironment -e 'PORT=10000' -e 'MEMORA_SMOKE_RENDER_PROBE=1' memora-pilot | Out-Null
+    } else {
+        Invoke-SmokeDocker run -d --pull=never --name $web --network $network --mount "$mount,readonly" @environment `
+            memora-pilot uvicorn backend.app.main:app --host 127.0.0.1 --port 8443 `
+            --ssl-certfile /smoke-tls/web.crt --ssl-keyfile /smoke-tls/web.key --no-access-log | Out-Null
+    }
     $createdWeb = $true
     $probe = @'
 import json
+import os
 import re
 import ssl
 import time
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 context = ssl.create_default_context(cafile="/smoke-tls/ca.crt")
-origin = "https://127.0.0.1:8443"
+render_probe = os.environ.get("MEMORA_SMOKE_RENDER_PROBE") == "1"
+origin = "http://127.0.0.1:10000" if render_probe else "https://127.0.0.1:8443"
 
-def read(path):
-    with urlopen(Request(origin + path, headers={"Accept": "text/html"}), context=context, timeout=3) as response:
+def read(path, host=None):
+    headers = {"Accept": "text/html"}
+    if render_probe:
+        headers["Host"] = host or "memora-smoke.test"
+    with urlopen(Request(origin + path, headers=headers), context=context, timeout=4) as response:
         assert response.status == 200
         return response.read().decode()
 
 for attempt in range(20):
     try:
+        started = time.monotonic()
         assert json.loads(read("/api/ready")) == {"status": "ready"}
+        elapsed_ms = round((time.monotonic() - started) * 1000)
         break
     except URLError:
         if attempt == 19:
@@ -104,7 +124,15 @@ assert json.loads(read("/api/health")) == {"status": "ok"}
 html = read("/app/workspaces/smoke")
 asset = re.search(r'src="(/assets/[^"]+\.js)"', html)
 assert asset and read(asset.group(1))
-print("Hosted smoke passed: PostgreSQL TLS, HTTPS, readiness, deep link, static asset.")
+if render_probe:
+    try:
+        read("/api/ready", host="wrong-host.test")
+        raise AssertionError("Expected the wrong Host to be rejected.")
+    except HTTPError as error:
+        assert error.code == 400
+    print(f"Render-style internal HTTP probe passed: readiness 200 in {elapsed_ms} ms with matching Host, 400 with wrong Host.")
+else:
+    print(f"Hosted HTTPS smoke passed: PostgreSQL TLS, readiness 200 in {elapsed_ms} ms, deep link, static asset.")
 '@
     $probe | docker @dockerArgs exec -i $web python -B -
     if ($LASTEXITCODE -ne 0) { throw 'Hosted HTTPS smoke probe failed.' }

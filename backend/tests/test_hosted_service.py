@@ -1,4 +1,7 @@
 from urllib.parse import urlsplit
+from threading import Event
+from time import monotonic
+from contextlib import contextmanager
 
 import httpx
 import pytest
@@ -157,6 +160,59 @@ def test_health_checks_database_without_exposing_failure(hosted_client, monkeypa
     assert readiness.headers["Cache-Control"] == "no-store"
     assert "event=database_failure phase=readiness stage=connect" in caplog.text
     assert "fixture-private-message" not in caplog.text
+
+
+def test_ready_logs_host_rejection_without_logging_host(hosted_client, monkeypatch, caplog):
+    client, engine = hosted_client
+
+    def unexpected():
+        pytest.fail("A rejected probe must not reach the database.")
+
+    monkeypatch.setattr(engine, "connect", unexpected)
+    response = client.get("/api/ready", headers={"Host": "private-untrusted-name.example.com"})
+    assert response.status_code == 400
+    assert "category=host_rejected status=400" in caplog.text
+    assert "private-untrusted-name" not in caplog.text
+
+
+@pytest.mark.parametrize("blocked_stage", ["connect", "probe"])
+def test_readiness_deadline_preserves_liveness_and_limits_inflight_checks(
+    hosted_client, monkeypatch, caplog, blocked_stage,
+):
+    client, engine = hosted_client
+    original_connect = engine.connect
+    release = Event()
+    calls = []
+    monkeypatch.setattr(main, "READINESS_TIMEOUT_SECONDS", 0.1)
+
+    class BlockedQuery:
+        def execute(self, _statement):
+            assert release.wait(5)
+
+    @contextmanager
+    def connect():
+        calls.append("connect")
+        if blocked_stage == "connect":
+            assert release.wait(5)
+            with original_connect() as connection:
+                yield connection
+        else:
+            yield BlockedQuery()
+
+    monkeypatch.setattr(engine, "connect", connect)
+    try:
+        started = monotonic()
+        first = client.get("/api/ready")
+        second = client.get("/api/ready")
+        assert monotonic() - started < 1.5
+        assert first.status_code == second.status_code == 503
+        assert first.json() == {"status": "unavailable"}
+        assert calls == ["connect"]
+        assert client.get("/api/health").json() == {"status": "ok"}
+        assert f"stage={blocked_stage} category=deadline_exceeded status=503 timeout_ms=100" in caplog.text
+    finally:
+        release.set()
+    assert client.get("/api/ready").json() == {"status": "ready"}
 
 
 def test_hosted_startup_logs_tls_category_and_suppresses_sensitive_cause(hosted_api, monkeypatch, caplog):
