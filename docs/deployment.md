@@ -62,6 +62,18 @@ Leave demo variables, Vault tokens, and the Geniffy account key out of the web s
 
 The container disables Uvicorn access logs. Use platform metrics and sanitized errors. Keep Authorization, Cookie and Set-Cookie headers, request and response bodies, email links, and database connection strings out of platform logs and tracing. A failed release can roll back to an image compatible with the applied schema. For an incompatible rollback, restore a verified backup to a separate database, verify it, and switch only after review. Avoid forcing an Alembic stamp or downgrading a live schema.
 
+## Local Docker smoke with the hosted TLS checks
+
+For Windows Docker Desktop, run this from the repository root after `memora-pilot` and `postgres:16` are available locally:
+
+```powershell
+.\scripts\smoke-hosted-docker.ps1
+```
+
+The script contains the exact Docker commands. It uses `--pull=never`, a new internal Docker network, a temporary certificate volume, and a PostgreSQL data tmpfs. The PostgreSQL host name is `memora-smoke-pg`, which is also in the server certificate. The test client verifies it with `sslmode=verify-full`; PostgreSQL requires a disposable matching client certificate for TCP. Uvicorn serves HTTPS on `127.0.0.1:8443` inside the web container, and the probe trusts the temporary CA for that request. The script publishes no ports, installs no trust roots, and uses no host environment file. It removes its own containers, network, and certificate volume at exit.
+
+The smoke test runs `alembic upgrade head` only against its disposable database, then checks HTTPS, database readiness, a frontend deep link, and a built asset. Use the regular Docker command and platform TLS for Render. The test's Uvicorn TLS arguments are only needed to exercise HTTPS directly in the isolated network.
+
 ## Deferred provisioning and credential storage
 
 The launch requires no Vault instance and no live Geniffy calls. Keep the standalone provisioning worker stopped. The existing Vault implementation and the job, recovery, and rotation interfaces remain available for future work.

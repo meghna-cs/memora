@@ -28,6 +28,18 @@ def test_hosted_settings_refuse_unsafe_database_and_demo_config(tmp_path):
             Settings(**{**config, **override})
 
 
+@pytest.mark.parametrize("override", [
+    {"frontend_origin": "http://127.0.0.1:8443"},
+    {"database_url": "postgresql://memora-smoke-pg/memora_smoke?sslmode=disable"},
+    {"database_url": "postgresql://memora-smoke-pg/memora_smoke?sslmode=require"},
+])
+def test_hosted_validation_has_no_loopback_or_docker_tls_exception(tmp_path, override):
+    settings = {"profile": "service", "frontend_origin": "https://127.0.0.1:8443",
+                "database_url": HOSTED_DB, "web_dist": tmp_path}
+    with pytest.raises(ValidationError, match="HTTPS origin, and PostgreSQL with sslmode=verify-full"):
+        Settings(**{**settings, **override})
+
+
 def test_hosted_environment_without_database_fails_without_reading_dotenv(tmp_path, monkeypatch):
     monkeypatch.setenv("MEMORA_LOAD_DOTENV", "0")
     monkeypatch.setenv("MEMORA_WEB_DIST", str(tmp_path))
