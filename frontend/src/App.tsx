@@ -25,7 +25,10 @@ export interface DashboardAccount {
 export function App({ account }: { account: DashboardAccount }) {
   const location = useLocation();
   const { access } = useContext(QueryContext);
-  useEffect(() => { queries.refreshStale(); }, [location.pathname]);
+  useEffect(() => {
+    // Page components manage their own reads. Keep the persistent shell current.
+    queries.refreshStale((path) => path === '/projects' || path === '/geniffy/status');
+  }, [location.pathname]);
   const [projectId, selectProject] = useState('memora');
   const [revision, setRevision] = useState(0);
   const projects = useApi<Project[]>('/projects');
@@ -45,8 +48,8 @@ export function App({ account }: { account: DashboardAccount }) {
       <nav aria-label="Main navigation">{nav.map(([path, name, Icon]) => <NavLink end={!path} key={path} to={dashboardPath(path)}><Icon size={17} />{name}</NavLink>)}
         <Link to={workspacePath()}><Layers3 size={17} /> Workspaces</Link>
       </nav>
-      <footer><div><span className={`dot ${connected ? 'online' : ''}`} />{connection.loading ? 'Checking Geniffy' : connected ? 'Geniffy connected' : 'Geniffy unavailable'}</div><small>{project?.space ?? 'Shared project space'}</small>
-        <div className="dashboard-account"><small>{account.email}</small>{account.action}</div>
+      <footer><div className="sidebar-connection"><span className={`dot ${connected ? 'online' : ''}`} />{connection.loading ? 'Checking Geniffy' : connected ? 'Geniffy connected' : 'Geniffy unavailable'}</div><small className="sidebar-space">{project?.space}</small>
+        <div className="dashboard-account"><small title={account.email}>{account.email}</small>{account.action}</div>
         {account.error && <p role="alert">{account.error}</p>}
       </footer>
     </aside>
@@ -57,7 +60,7 @@ export function App({ account }: { account: DashboardAccount }) {
           {projects.data?.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
         </select></label>
       </div>
-      <main id="workspace-content" key={project?.id ?? 'loading'}>
+      <main id="workspace-content" tabIndex={-1} key={project?.id ?? 'loading'}>
         <Feedback {...projects} />
         <Routes>
           <Route path="projects" element={projects.data && <Projects projects={projects.data} select={selectProject} status={connection.data} />} />

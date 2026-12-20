@@ -89,7 +89,7 @@ export function Homepage() {
         <div className="public-width hero-layout">
           <p className="hero-product"><span /> The Collective Engineering Memory</p>
           <h1 id="public-headline">One shared engineering<br className="hero-break" /> memory for <span>every AI agent.</span></h1>
-          <p className="hero-description">Connect your AI coding agents to a persistent project memory. Preserve architectural decisions, verified fixes, debugging knowledge and handoffs across agents and sessions.</p>
+          <p className="hero-description">Save architectural decisions, verified fixes, and handoffs in one project memory. Give Codex and other supported coding agents the context to pick up where the last session ended.</p>
           <div className="public-actions">
             <Link className="public-button public-primary" to="/signup">Get started <ArrowRight size={17} aria-hidden="true" /></Link>
             <a className="public-button public-secondary" href="#how-it-works">See how it works <ArrowDown size={15} aria-hidden="true" /></a>

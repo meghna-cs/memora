@@ -83,9 +83,10 @@ test('demo owner signs in, restores a session, loads real local metadata and sig
   await page.getByRole('button', { name: 'Log in' }).click();
   expect(await (await status).json()).toMatchObject({ key_configured: false, connected: false });
   await expect(page).toHaveURL(/\/app\/projects$/);
-  await expect(page.getByRole('row', { name: /MEMORA/ })).toBeVisible();
+  const memoraProject = page.getByRole('list', { name: 'Registered projects' }).getByRole('heading', { name: 'MEMORA' });
+  await expect(memoraProject).toBeVisible();
   await page.reload();
-  await expect(page.getByRole('row', { name: /MEMORA/ })).toBeVisible();
+  await expect(memoraProject).toBeVisible();
   await page.getByRole('button', { name: 'Sign out' }).click();
   await expect(page).toHaveURL(/\/login$/);
   expect((await page.request.get('/api/projects')).status()).toBe(401);

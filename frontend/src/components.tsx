@@ -1,13 +1,15 @@
 import { useEffect, useRef, useState } from 'react';
 import type { FormEvent, ReactNode } from 'react';
-import { AlertTriangle, ArrowUpRight, Database, X } from 'lucide-react';
+import { AlertTriangle, ArrowUpRight, CheckCircle2, Database, RefreshCw, X } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import { date, label } from './api';
 import type { NativeItem, RecordItem } from './api';
 import { dashboardPath } from './routes';
 
-export function Panel({ title, children, action }: { title: string; children: ReactNode; action?: ReactNode }) {
-  return <section className="panel"><header className="panel-head"><h2>{title}</h2>{action}</header>{children}</section>;
+export function Panel({ title, children, action, description }: { title: string; children: ReactNode; action?: ReactNode; description?: string }) {
+  return <section className="panel"><header className="panel-head"><div><h2>{title}</h2>
+    {description && <p>{description}</p>}
+  </div>{action}</header>{children}</section>;
 }
 
 export function Heading({ title, subtitle, action }: { title: string; subtitle: string; action?: ReactNode }) {
@@ -20,11 +22,11 @@ export function Feedback({ loading, refreshing, data, error, empty }: {
   if (loading) return <div className="skeleton" role="status" aria-label="Loading section">
     <span /><span /><span />
   </div>;
-  if (error) return <p className={`feedback ${data === undefined ? 'error' : ''}`} role={data === undefined ? 'alert' : 'status'}>
-    <AlertTriangle size={17} />{data === undefined ? error : `Showing last loaded data. ${error}`}
+  if (error) return <p className={`feedback ${data === undefined ? 'error' : 'stale'}`} role={data === undefined ? 'alert' : 'status'}>
+    <AlertTriangle size={17} aria-hidden="true" />{data === undefined ? error : `Showing last loaded data. ${error}`}
   </p>;
-  if (refreshing) return <p className="feedback" role="status">Refreshing…</p>;
-  if (empty) return <p className="feedback"><Database size={17} />{empty}</p>;
+  if (refreshing) return <p className="feedback refreshing" role="status"><RefreshCw size={13} aria-hidden="true" />Refreshing…</p>;
+  if (empty) return <p className="feedback empty"><Database size={17} aria-hidden="true" />{empty}</p>;
   return null;
 }
 
@@ -42,7 +44,7 @@ export function Dialog({ title, close, children }: { title: string; close: () =>
 }
 
 export function StatusTag({ value }: { value?: string }) {
-  const tone = ['learned', 'completed', 'resolved', 'accepted', 'connected', 'approved'].includes(value ?? '') ? 'mint'
+  const tone = ['learned', 'completed', 'resolved', 'accepted', 'connected', 'approved', 'active', 'enabled'].includes(value ?? '') ? 'mint'
     : ['failed', 'rejected', 'unavailable'].includes(value ?? '') ? 'red'
       : ['reading', 'handoff_pending', 'draft', 'proposed', 'investigating', 'pending', 'off'].includes(value ?? '') ? 'amber' : '';
   return <span className={`tag ${tone}`}>{label(value)}</span>;
@@ -90,7 +92,7 @@ export function useAction() {
 }
 
 export function ActionResult({ error, notice }: { error: string; notice: string }) {
-  return <>{error && <Feedback error={error} />}{notice && <p className="notice" role="status">{notice}</p>}</>;
+  return <>{error && <Feedback error={error} />}{notice && <p className="notice" role="status"><CheckCircle2 size={16} aria-hidden="true" />{notice}</p>}</>;
 }
 
 export const values = (event: FormEvent<HTMLFormElement>) => {

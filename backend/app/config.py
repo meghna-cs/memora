@@ -83,7 +83,12 @@ class Settings(BaseModel):
     resend_api_key: SecretStr = SecretStr("")
     hackathon_demo: bool = False
     hackathon_project_keys: dict[UUID, SecretStr] = Field(default_factory=dict, repr=False, exclude=True)
-    workspace_memory_store: Literal["", "render-env"] = ""
+    workspace_memory_store: Literal["", "render-env", "vault", "postgres-encrypted"] = ""
+    mcp_signing_key: SecretStr = SecretStr("")
+    project_store_key: SecretStr = SecretStr("")
+    vault_address: str = ""
+    vault_mount: str = ""
+    vault_runtime_token: SecretStr = SecretStr("")
 
     @model_validator(mode="after")
     def validate_hackathon_demo(self):
@@ -122,6 +127,9 @@ class Settings(BaseModel):
     def validate_hosted_service(self):
         if self.workspace_memory_store and (self.web_dist is None or self.hackathon_demo):
             raise ValueError("Render workspace memory requires the hosted service configuration.")
+        if self.mcp_signing_key.get_secret_value() and (not self.workspace_memory_store or
+                not re.fullmatch(r"[A-Za-z0-9_-]{43,128}", self.mcp_signing_key.get_secret_value())):
+            raise ValueError("Project MCP requires hosted workspace memory and a random signing key.")
         if self.web_dist is None:
             return self
         try:
@@ -183,4 +191,9 @@ class Settings(BaseModel):
             hackathon_demo=hackathon,
             hackathon_project_keys=load_hackathon_keys(raw_keys) if raw_keys is not None else {},
             workspace_memory_store=memory_store,
+            mcp_signing_key=env.get("MEMORA_MCP_SIGNING_KEY", ""),
+            project_store_key=env.get("MEMORA_PROJECT_STORE_KEY", ""),
+            vault_address=env.get("MEMORA_VAULT_ADDR", ""),
+            vault_mount=env.get("MEMORA_VAULT_MOUNT", ""),
+            vault_runtime_token=env.get("MEMORA_VAULT_RUNTIME_TOKEN", ""),
         )

@@ -7,11 +7,12 @@ from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, SecretStr, field_validator
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from .auth import TOKEN
-from .models import Input, User, WorkspaceInvitation, WorkspaceMembership, WorkspaceRole, utc_now
+from .models import (Input, ProjectMcpToken, User, UserSession, WorkspaceInvitation, WorkspaceMembership,
+                     WorkspaceProject, WorkspaceRole, utc_now)
 from .workspaces import lock_workspace, member_workspace
 
 INVITATION_LIFETIME = timedelta(days=7)
@@ -173,6 +174,11 @@ def workspace_members_router(session, current_user, settings, delivery, rate_lim
             raise HTTPException(403, "Admins can only remove ordinary members.")
         if target.role == WorkspaceRole.OWNER:
             raise HTTPException(409, "Transfer ownership before removing the owner.")
+        db.execute(update(ProjectMcpToken).where(
+            ProjectMcpToken.revoked_at.is_(None),
+            ProjectMcpToken.project_id.in_(select(WorkspaceProject.id).where(WorkspaceProject.workspace_id == workspace.id)),
+            ProjectMcpToken.session_digest.in_(select(UserSession.token_hash).where(UserSession.user_id == target.user_id)),
+        ).values(revoked_at=utc_now()))
         db.delete(target)
         db.commit()
         return Response(status_code=204)

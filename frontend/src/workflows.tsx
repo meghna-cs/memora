@@ -25,8 +25,9 @@ export function Explorer({ base }: { base: string }) {
   const records = useApi<Records>(mode === 'records' ? `${base}/memories?${params}` : null);
   const facts = useApi<NativeResult>(mode === 'learned' ? `${base}/facts?cursor=${cursor}` : null);
   const next = mode === 'learned' ? facts.data?.next : records.data?.next;
+  const textFilter = query.trim().toLowerCase();
   const filtered = records.data?.items.filter((item) =>
-    [item.title, item.summary, item.source_agent, item.details, item.evidence].some((field) => field?.toLowerCase().includes(query.toLowerCase()))
+    (!textFilter || [item.title, item.summary, item.source_agent, item.details, item.evidence].some((field) => field?.toLowerCase().includes(textFilter)))
     && (!since || (item.created_at ?? '').slice(0, 10) >= since)
     && (!learning || item.learning_status === learning)
     && (!confidence || (item.confidence != null && item.confidence >= Number(confidence))),
@@ -40,19 +41,18 @@ export function Explorer({ base }: { base: string }) {
       <div className="actions tabs">
         <button className="button" aria-pressed={mode === 'records'} onClick={() => { setMode('records'); setCursor(0); }}>Structured records</button>
         <button className="button" aria-pressed={mode === 'learned'} onClick={() => { setMode('learned'); setCursor(0); }}>Learned facts</button>
-        <Link to={dashboardPath('/review')}>Review Queue</Link>
+        <Link className="panel-link" to={dashboardPath('/review')}>Review Queue <ArrowRight size={14} aria-hidden="true" /></Link>
       </div>
       {mode === 'records' ? <>
-        <div className="category-strip" aria-label="Memory categories">{([
-          ['FAILED_APPROACH', 'Failed approaches'], ['VERIFIED_FIX', 'Verified fixes'], ['ARCHITECTURE', 'Architecture'],
-          ['INCIDENT', 'Incidents'], ['REVIEW_FEEDBACK', 'Review feedback'], ['CONVENTION', 'Conventions'], ['HANDOFF', 'Handoffs'],
-        ]).map(([key, title]) => <button key={key} className="button small" aria-pressed={category === key}
-          onClick={() => { setCategory(category === key ? '' : key); setCursor(0); }}>{title}</button>)}</div>
         <div className="filters">
           <label>Type<select value={category} onChange={(event) => { setCategory(event.target.value); setCursor(0); }}>
             <option value="">All categories</option>{categories.map((item) => <option key={item} value={item}>{label(item)}</option>)}
           </select></label>
-          <label>Search this page<input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Title or evidence" /></label>
+          <label className="grow">Search this page<input type="search" value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Title or evidence" /></label>
+        </div>
+        <details className="disclosure">
+          <summary>More filters{(agentFilter || since || confidence || learning) ? ' · active' : ''}</summary>
+          <div className="filters">
           <form className="action-form" onSubmit={(event) => { event.preventDefault(); setAgentFilter(agent.trim()); setCursor(0); }}>
             <label>Exact source agent<input value={agent} onChange={(event) => setAgent(event.target.value)} maxLength={200} /></label>
             <button className="button small">Filter agent</button>
@@ -62,7 +62,8 @@ export function Explorer({ base }: { base: string }) {
           <label>Learning status<select value={learning} onChange={(event) => setLearning(event.target.value)}>
             <option value="">Any status</option><option>learned</option><option>reading</option><option>failed</option>
           </select></label>
-        </div>
+          </div>
+        </details>
         <Feedback {...records} />{filtered && <RecordList items={filtered} />}
       </> : <>
         <div className="filters"><label>Geniffy fact status<select value={factStatus} onChange={(event) => setFactStatus(event.target.value)}>
@@ -135,8 +136,8 @@ export function Handoffs({ base }: { base: string }) {
     <Heading title="Agent Handoffs" subtitle="Keep track of completed work, blockers, and the next task a fresh agent can pick up."
       action={<button className="button primary" onClick={() => setShowForm(!showForm)}><Plus size={17} />{showForm ? 'Close form' : 'New handoff'}</button>} />
     {showForm && <Dialog title="New agent handoff" close={() => setShowForm(false)}><HandoffForm path={`${base}/handoffs`} finished={() => setShowForm(false)} /></Dialog>}
-    <Panel title="Shared handoffs"><Feedback {...handoffs} />
-      {handoffs.data?.items.length === 0 && <Feedback empty="No handoffs have been recorded for this project." />}
+    <Panel title="Shared handoffs" description="Open a handoff to see what changed, what’s blocked, and what to do next.">
+      <Feedback {...handoffs} empty={handoffs.data?.items.length === 0 ? 'No handoffs have been recorded for this project.' : undefined} />
       <ul className="handoff-rows">{handoffs.data?.items.map((item) => <li key={item.id}>
         <Link to={dashboardPath(`/handoffs/${item.id}`)}><GitPullRequest size={18} /><div><strong>{item.title}</strong>
           <p>{item.source_agent} <ArrowRight size={12} /> {item.handoff?.receiving_agent || 'Unassigned'}</p>

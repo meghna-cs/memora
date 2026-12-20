@@ -1,0 +1,23 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "DenyCloudShellIdentities",
+      "Effect": "Deny",
+      "Principal": {"AWS": [
+        "arn:aws:iam::<STAGING_AWS_ACCOUNT_ID>:user/memora-staging-admin",
+        "arn:aws:iam::<STAGING_AWS_ACCOUNT_ID>:role/MemoraStagingCanary"
+      ]},
+      "Action": "sts:AssumeRole"
+    },
+    {
+      "Sid": "AllowOnlyTheStagingProvisioningWorkload",
+      "Effect": "Allow",
+      "Principal": {"AWS": "<STAGING_WORKER_SOURCE_ROLE_ARN>"},
+      "Action": "sts:AssumeRole",
+      "Condition": {
+        "StringEquals": {"aws:RequestedRegion": "ap-southeast-1"}
+      }
+    }
+  ]
+}

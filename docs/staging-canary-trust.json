@@ -1,0 +1,15 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "AllowOnlyTheStagingOperatorWithMfa",
+      "Effect": "Allow",
+      "Principal": {"AWS": "arn:aws:iam::<STAGING_AWS_ACCOUNT_ID>:user/memora-staging-admin"},
+      "Action": "sts:AssumeRole",
+      "Condition": {
+        "Bool": {"aws:MultiFactorAuthPresent": "true"},
+        "StringEquals": {"aws:RequestedRegion": "ap-southeast-1"}
+      }
+    }
+  ]
+}

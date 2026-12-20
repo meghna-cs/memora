@@ -13,7 +13,7 @@ from backend.app.database import create_database_engine
 from backend.app.models import ProvisioningJob, Workspace, WorkspaceInvitation, WorkspaceMembership, WorkspaceProject, utc_now
 from backend.app.project_provisioning import enqueue_provisioning
 
-HEAD = "0007_revocation_checkpoint"
+HEAD = "0008_project_memory_access"
 
 LEGACY_PROJECT = (
     "CREATE TABLE project (id VARCHAR(48) NOT NULL PRIMARY KEY, name VARCHAR NOT NULL, "
@@ -328,4 +328,5 @@ def test_fresh_postgresql_offline_migrations():
     assert "WHERE status = 'pending'" in ddl
     assert "CREATE TABLE provisioning_job" in ddl and "CREATE TABLE project_credential" in ddl
     assert "CREATE UNIQUE INDEX uq_provisioning_job_active_project" in ddl
+    assert "CREATE TABLE project_mcp_token" in ddl and "CREATE TABLE project_secret" in ddl
     assert "FOREIGN KEY(project_id, target_space) REFERENCES workspace_project" in ddl

@@ -41,6 +41,8 @@ Leave demo variables, Vault tokens, and the Geniffy account key out of the web s
        public.workspace_invitation, public.workspace_project, public.provisioning_job
        TO memora_web;
    GRANT SELECT ON public.alembic_version, public.project_credential TO memora_web;
+   GRANT SELECT, INSERT ON public.project_mcp_token TO memora_web;
+   GRANT UPDATE (revoked_at, connected_at) ON public.project_mcp_token TO memora_web;
    ```
 
    Ensure the login can connect to the selected database. Keep DDL rights and ownership with the migrator. Verify the web role by running the post-deploy pilot flow.
@@ -56,7 +58,7 @@ Leave demo variables, Vault tokens, and the Geniffy account key out of the web s
    python -m alembic current
    ```
 
-   Expect `0007_revocation_checkpoint (head)` for this release. Use one migration runner at a time. On a free web service, run migrations in the approved operator environment before starting the container. Startup validates the installed revision and never applies it automatically. [Render pre-deploy commands](https://render.com/docs/deploys)
+   Expect `0008_project_memory_access (head)` for this release. Use one migration runner at a time. On a free web service, run migrations in the approved operator environment before starting the container. Startup validates the installed revision and never applies it automatically. [Render pre-deploy commands](https://render.com/docs/deploys)
 2. In an environment with Docker, build the candidate with `docker build -t memora-pilot .`. On Render, choose **Web Service** with the **Docker** runtime, repository root as the build context, and the root `Dockerfile`. Keep the Docker Command override blank and automatic deploys off for the first pilot. Use one instance and set `FRONTEND_ORIGIN` to the selected Render HTTPS hostname. Configure `/api/ready` as the health check. It checks database connectivity and returns a generic 503 on failure. `/api/health` reports process liveness. Use one hostname for browsers and health checks. Confirm ingress strips spoofed forwarding headers and apply edge limits to signup, login, and invite submission before opening registration widely. [Render Docker](https://render.com/docs/docker) · [Render health checks](https://render.com/docs/health-checks)
 3. Visit the HTTPS homepage, sign up and sign in, create a workspace and two projects, and reload a project deep link in the browser. Verify unauthenticated or cross-workspace requests are rejected. Confirm logout invalidates the session and the app has no demo access. The local Vite production preview remains static-only; use the hosted image for this check.
 4. For collaborator email, verify your sending domain and disable link tracking for invitation messages. Invite a collaborator and have them open the email and sign in with the invited address, then verify their workspace and project access. The email provider accepting the submission does not guarantee delivery. If submission is uncertain, a workspace owner can revoke the pending invitation and create a new one. The hosted API leaves invitation creation unavailable when no sender is configured. Account registration does not yet verify the email address or support password recovery. Keep those limitations in mind when selecting the pilot audience. [Resend email API](https://resend.com/docs/api-reference/emails/send-email)
@@ -83,7 +85,7 @@ Run `.\scripts\smoke-hosted-docker.ps1 -RenderProbe` to test Render's internal H
 
 ## Hosted workspace memory
 
-The manual pilot uses Render's private service environment and a one-shot registration command on the operator's workstation. Deploy it on the existing web service. Leave the AWS/Vault worker stopped. The runtime consumes project-restricted keys only. No migration is required when the database is already at `0007_revocation_checkpoint`. [Render private environment variables](https://render.com/docs/configure-environment-variables)
+Manual registration uses Render's private service environment and a one-shot command on the operator's workstation. The runtime consumes project-restricted keys only. The current release expects Alembic revision `0008_project_memory_access`. [Render private environment variables](https://render.com/docs/configure-environment-variables)
 
 ### Provider prerequisite for `team_nova`
 
@@ -116,4 +118,4 @@ Keep the existing shared `team_nova` memory out of workspace projects. Every pro
 
 For rotation, add a **new** Render secret name and deploy it alongside the old one before registering the replacement. Registration switches the active reference atomically and leaves the old credential marked `retiring` in PostgreSQL. Confirm the replacement works, revoke the exact old key in Geniffy, then remove its Render variable. The manual command does not claim provider revocation. To disable access across the service, unset `MEMORA_WORKSPACE_MEMORY_STORE` and redeploy. To disable just one project, revoke its key, remove its Render variable, and redeploy. Keep the database rows and provider memories intact.
 
-The existing worker, Vault and AWS adapters remain available for separately authorized staging. Its activation gate stays staging-only. Render Free web services do not support shell access or one-off jobs, so run the manual registration locally. [Render Free limits](https://render.com/docs/free) · [Staging worker infrastructure](provider-provisioning.md)
+The existing single-job worker command remains staging-only. Render Free web services do not support shell access or one-off jobs, so run manual registration locally. For the separately approved automatic worker and Codex setup, see [Project Memory in Codex](project-memory.md). [Render Free limits](https://render.com/docs/free) · [Staging worker infrastructure](provider-provisioning.md)

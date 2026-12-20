@@ -1,5 +1,7 @@
 .env
 .env.*
+.mcp.json
+.vscode/mcp.json
 .git
 .agents
 .codex

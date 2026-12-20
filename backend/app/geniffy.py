@@ -1,3 +1,4 @@
+import json
 import re
 from threading import Lock
 from time import monotonic
@@ -10,9 +11,10 @@ from .read_cache import ReadCache
 
 
 ORIGIN = "https://api.geniffy.com"
+MCP_RESPONSE_LIMIT = 2_000_000
 SECRET = re.compile(r"gnf_live_[A-Za-z0-9_-]+", re.IGNORECASE)
 SENSITIVE = re.compile(
-    r"gnf_live_[\w-]+|(?:\bbearer\s+)[\w.~/+\-=]{8,}|"
+    r"(?:gnf_live_|memora_mcp_)[\w-]+|(?:\bbearer\s+)[\w.~/+\-=]{8,}|"
     r"\b(?:api[_-]?key|password|secret|access[_-]?token)\s*[:=]\s*[\"']?[^\s\"',;]{8,}|"
     r"\b(?:ghp_|github_pat_|sk-(?:proj-)?|AKIA)[A-Za-z0-9_-]{12,}",
     re.IGNORECASE,
@@ -45,6 +47,59 @@ def redact(data):
     if isinstance(data, list):
         return [redact(item) for item in data]
     return data
+
+
+def mcp_json_messages(data):
+    try:
+        value = json.loads(data)
+    except (ValueError, RecursionError):
+        return ()
+    return value if isinstance(value, list) else (value,)
+
+
+def mcp_sse_frames(chunks):
+    """Yield complete SSE frames with normalized line endings."""
+    pending = bytearray()
+    trailing_cr = False
+    for chunk in chunks:
+        if not chunk:
+            continue
+        if trailing_cr and chunk.startswith(b"\n"):
+            chunk = chunk[1:]
+        trailing_cr = chunk.endswith(b"\r")
+        start = max(0, len(pending) - 1)
+        pending.extend(chunk.replace(b"\r\n", b"\n").replace(b"\r", b"\n"))
+        consumed = 0
+        while (end := pending.find(b"\n\n", start)) != -1:
+            start = end + 2
+            yield bytes(pending[consumed:start])
+            consumed = start
+        del pending[:consumed]
+
+
+def mcp_sse_messages(frame):
+    data = []
+    for line in frame.removeprefix(b"\xef\xbb\xbf").split(b"\n"):
+        field, _, value = line.partition(b":")
+        if field == b"data":
+            data.append(value.removeprefix(b" "))
+    return mcp_json_messages(b"\n".join(data)) if data else ()
+
+
+def mcp_reply(messages, request_id):
+    return next((message for message in messages
+                 if isinstance(message, dict) and message.get("jsonrpc") == "2.0"
+                 and "method" not in message and type(message.get("id")) is type(request_id)
+                 and message.get("id") == request_id and ("result" in message) != ("error" in message)), None)
+
+
+def bounded_mcp_chunks(response):
+    remaining = MCP_RESPONSE_LIMIT
+    for chunk in response.iter_bytes():
+        remaining -= len(chunk)
+        if remaining < 0:
+            raise HTTPException(502, "The project memory response exceeded its size limit.")
+        yield chunk
 
 
 class GeniffyVerificationError(HTTPException):
@@ -91,6 +146,30 @@ class Geniffy:
 
     def close(self):
         self.client.close()
+
+    def mcp(self, payload, headers):
+        try:
+            with self.client.stream("POST", "/mcp", json=payload, headers=headers) as response:
+                if response.status_code in {401, 403}:
+                    self._clear_authorization()
+                    raise HTTPException(503, "The project memory provider refused the connection.")
+                if response.status_code >= 300:
+                    raise HTTPException(503, "The project memory provider could not process the MCP request.")
+                chunks = bounded_mcp_chunks(response)
+                media_type = response.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+                request_id = payload.get("id")
+                if media_type == "text/event-stream" and "method" in payload and type(request_id) in (int, str):
+                    body = bytearray()
+                    # The POST stream belongs to one request. Keep all preceding
+                    # events, then close upstream once its response is complete.
+                    for frame in mcp_sse_frames(chunks):
+                        body.extend(frame)
+                        if mcp_reply(mcp_sse_messages(frame), request_id) is not None:
+                            return response.status_code, response.headers, bytes(body)
+                    raise HTTPException(502, "The project memory stream ended before its MCP response.")
+                return response.status_code, response.headers, b"".join(chunks)
+        except httpx.RequestError:
+            raise HTTPException(503, "The project memory provider could not be reached.") from None
 
     def read(self, path, *, params=None, ttl=15, authorize=None):
         if authorize is not None:

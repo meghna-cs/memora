@@ -26,7 +26,7 @@ async function createWorkspace(page: Page, name: string) {
   await expect(page.getByRole('heading', { name, exact: true })).toBeVisible();
 }
 
-test('project memory panel renders workspace save and recall responses', async ({ page }) => {
+test('project memory panel renders workspace save and recall responses', async ({ page }, info) => {
   test.skip(!process.env.MEMORA_TEST_LOCAL_BACKEND, 'Enable the isolated local FastAPI server for this check.');
   await signUpAndLogin(page, 'memory-owner');
   await createWorkspace(page, 'Pilot workspace');
@@ -43,7 +43,20 @@ test('project memory panel renders workspace save and recall responses', async (
 
   await page.route(`**${endpoint}`, async (route) => {
     const response = await route.fetch();
-    await route.fulfill({ response, json: { ...(await response.json()), memory_configured: true } });
+    await route.fulfill({ response, json: { ...(await response.json()), memory_configured: true, mcp_available: true } });
+  });
+  let connectionCreated = false;
+  const connection = { id: 'fixture-connection', expires_at: 2000000000, connected_at: null };
+  await page.route(`**${endpoint}/mcp-credential`, async (route) => {
+    expect(route.request().method()).toBe('POST');
+    connectionCreated = true;
+    await route.fulfill({ json: { ...connection, token: 'browser-token-fixture' } });
+  });
+  await page.route(`**${endpoint}/mcp-credentials`, (route) => route.fulfill({ json: connectionCreated ? [connection] : [] }));
+  await page.route(`**${endpoint}/mcp-credentials/${connection.id}`, async (route) => {
+    expect(route.request().method()).toBe('DELETE');
+    connectionCreated = false;
+    await route.fulfill({ status: 204 });
   });
   await page.route(`**${endpoint}/memories`, async (route) => {
     if (route.request().method() === 'POST') {
@@ -62,6 +75,15 @@ test('project memory panel renders workspace save and recall responses', async (
   });
 
   await link.click();
+  const config = page.getByLabel('Codex configuration');
+  await expect(config).toHaveValue(/url = "http:\/\/localhost:15173\/api\/mcp\/[\w-]+\/[\w-]+"/);
+  await expect(config).toHaveValue(/bearer_token_env_var = "MEMORA_MCP_[A-F0-9]{32}"/);
+  await page.getByRole('button', { name: 'Create connection token' }).click();
+  await expect(page.getByRole('button', { name: 'Copy connection token' })).toBeVisible();
+  await expect(config).not.toHaveValue(/browser-token-fixture/);
+  await page.getByRole('button', { name: 'Revoke token' }).click();
+  await page.getByRole('button', { name: 'Confirm revoke' }).click();
+  await expect(page.getByRole('button', { name: 'Copy connection token' })).toHaveCount(0);
   await expect(page.getByText('No project records have been saved from MEMORA.')).toBeVisible();
   await page.getByLabel('Memory title').fill(record.title);
   await page.getByLabel('What should the project remember?').fill('Keep the violet manifest.');
@@ -71,6 +93,16 @@ test('project memory panel renders workspace save and recall responses', async (
   await page.getByLabel('Search project memory').fill('violet manifest');
   await page.getByRole('button', { name: 'Search memory' }).click();
   await expect(page.getByText('Keep the violet manifest.', { exact: true })).toBeVisible();
+  for (const width of [1280, 820, 390]) {
+    await page.setViewportSize({ width, height: 900 });
+    await expect(page.getByRole('heading', { name: 'Release pilot' })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Connect Codex in VS Code' })).toBeVisible();
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
+    if (width !== 820) {
+      await page.evaluate(() => window.scrollTo(0, 0));
+      await page.screenshot({ path: info.outputPath(`project-memory-${width}.png`), fullPage: true });
+    }
+  }
 });
 
 test('workspace creation, selection, rename and membership isolation in the authenticated app', async ({ page }) => {
@@ -116,7 +148,7 @@ test('workspace projects can be managed without provisioning or crossing workspa
   await page.getByRole('link', { name: /Release automation/ }).click();
   const projectUrl = page.url();
   const projectId = new URL(projectUrl).pathname.split('/').at(-1);
-  await expect(page.getByRole('heading', { name: 'Product workshop' })).toBeVisible();
+  await expect(page.getByRole('navigation', { name: 'Project breadcrumbs' })).toContainText('Product workshop');
   await expect(page.getByRole('heading', { name: 'Release automation' })).toBeVisible();
   await expect(page.getByText('Pending provisioning')).toBeVisible();
   await expect(page.getByRole('link', { name: 'https://example.com/team/release' })).toBeVisible();
@@ -130,7 +162,7 @@ test('workspace projects can be managed without provisioning or crossing workspa
   await page.getByRole('button', { name: 'Archive project' }).click();
   await expect(page.getByText('Project archived.')).toBeVisible();
   await page.getByRole('link', { name: 'Back to projects' }).click();
-  await page.getByRole('link', { name: /Release engineering.*Archived/ }).click();
+  await page.getByRole('link', { name: /Release engineering.*archived/i }).click();
   await page.getByRole('button', { name: 'Restore project' }).click();
   await expect(page.getByText('Project restored.')).toBeVisible();
   await expect(page.getByText('Pending provisioning')).toBeVisible();

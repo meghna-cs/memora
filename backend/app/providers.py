@@ -166,6 +166,12 @@ class AuthorizedMemoryClient:
         self._authorize()
         return value
 
+    def mcp(self, payload, headers):
+        self._authorize()
+        value = self._client.mcp(payload, headers)
+        self._authorize()
+        return value
+
 
 class HackathonProviders:
     """Local-only provider clients bound to independently restricted project keys."""

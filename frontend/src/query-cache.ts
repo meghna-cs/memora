@@ -1,6 +1,7 @@
 export interface QueryState<T> {
   data?: T;
   error?: string;
+  errorStatus?: number;
   loading: boolean;
   refreshing?: boolean;
 }
@@ -134,6 +135,7 @@ export class QueryCache {
       this.publish(entry, {
         data: workspaceDenied ? undefined : entry.state.data, loading: false,
         error: error instanceof Error ? error.message : 'The request failed.',
+        errorStatus: error instanceof ApiError ? error.status : undefined,
       });
     }).finally(() => {
       if (entry.flight === flight) entry.flight = undefined;
@@ -161,9 +163,10 @@ export class QueryCache {
     }
   }
 
-  refreshStale() {
+  refreshStale(match?: (path: string) => boolean) {
     for (const entry of this.entries.values()) {
-      if (entry.listeners.size && entry.load && (entry.path !== '/geniffy/status' || this.expired(entry))) {
+      if (entry.listeners.size && entry.load && (!match || match(entry.path))
+          && (entry.path !== '/geniffy/status' || this.expired(entry))) {
         void this.ensure(entry, entry.load);
       }
     }

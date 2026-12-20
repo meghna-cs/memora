@@ -24,8 +24,7 @@ def provisioning_project(db, job, approval=None, *, lock=False):
     project = db.scalar(query)
     if (project is None or project.provider_space != job.target_space
             or job.target_space != f"memora-wp-{UUID(job.project_id).hex}"
-            or approval is not None and (job.id, project.id, project.workspace_id)
-            != (approval.job_id, approval.project_id, approval.workspace_id)):
+            or approval is not None and not approval.allows_project(db, job, project)):
         raise ActivationRejected("The job does not match its approved workspace, project, and reserved space.")
     if job.phase in {"reconcile", "verify"} and (
         not job.attempt_id or job.provider_key_name != f"memora-{job.project_id}-{job.attempt_id}"
@@ -34,9 +33,13 @@ def provisioning_project(db, job, approval=None, *, lock=False):
     return project
 
 
+class ArchivedProjectRejected(ActivationRejected):
+    pass
+
+
 def check_archival(project, phase):
     if project.archived_at is not None and phase in {"materialize", "issue"}:
-        raise ActivationRejected("Archived projects cannot start provisioning or issue keys.")
+        raise ArchivedProjectRejected("Archived projects cannot start provisioning or issue keys.")
 
 
 def preflight_job(engine, approval):
@@ -58,7 +61,7 @@ class ProvisioningWorker:
     def __init__(self, engine, provider: ProvisioningProvider, secrets: SecretStore, *,
                  clock: Callable[[], datetime] = utc_now, lease=timedelta(minutes=2), max_failures=5,
                  default_key_lifetime: timedelta | None = None, approval=None,
-                 check_secret_destination: Callable[[str], None] | None = None):
+                 check_secret_destination: Callable[[str], None] | None = None, secret_backend=None):
         self.sessions = sessionmaker(engine, expire_on_commit=False)
         self.provider = provider
         self.secrets = secrets
@@ -68,9 +71,11 @@ class ProvisioningWorker:
         self.default_key_lifetime = default_key_lifetime
         self.approval = approval
         self.check_secret_destination = check_secret_destination
+        self.secret_backend = secret_backend
+        self.reference_prefix = getattr(secrets, "reference_prefix", "project-key/")
 
     def run_once(self, *, job_id) -> bool:
-        if not job_id or self.approval is not None and job_id != self.approval.job_id:
+        if not job_id or self.approval is not None and not self.approval.allows_job(job_id):
             raise ActivationRejected("An explicitly approved job is required.")
         job, phase = self._claim(job_id)
         if job is None:
@@ -136,6 +141,10 @@ class ProvisioningWorker:
                             .limit(1).with_for_update(skip_locked=True))
             if job is None:
                 return None, None
+            if (job.secret_backend is not None and job.secret_backend != self.secret_backend
+                    or self.secret_backend == "postgres-encrypted" and job.secret_backend is None and job.attempt_number):
+                raise ActivationRejected("The job belongs to a different credential store.")
+            job.secret_backend = self.secret_backend
             phase = job.phase
             project = provisioning_project(db, job, self.approval)
             check_archival(project, phase)
@@ -207,9 +216,8 @@ class ProvisioningWorker:
         self._finish(job, status, code=failure.code or "provider_operation_failed",
                      message="The provisioning operation could not be completed.", request_id=failure.request_id)
 
-    @staticmethod
-    def _reference(job):
-        return f"project-key/{job.attempt_id}"
+    def _reference(self, job):
+        return f"{self.reference_prefix}{job.attempt_id}"
 
     def _check_destination(self, job):
         try:
@@ -217,6 +225,12 @@ class ProvisioningWorker:
         except SecretStoreError as error:
             raise ProviderFailure(retryable=error.retryable, issuance_rejected=True,
                                   code="secret_store_failed") from None
+
+    def _delete_secret(self, db, reference):
+        if delete_in_transaction := getattr(self.secrets, "delete_in_transaction", None):
+            delete_in_transaction(db, reference)
+        else:
+            self.secrets.delete(reference)
 
     def _issue(self, job):
         if job.requested_expiry is not None and as_utc(job.requested_expiry) <= self.clock():
@@ -238,7 +252,10 @@ class ProvisioningWorker:
                 ProjectCredential.project_id == job.project_id,
             )) or 0
             try:
-                self.secrets.put(reference, response.secret)
+                if put_in_transaction := getattr(self.secrets, "put_in_transaction", None):
+                    put_in_transaction(db, reference, response.secret)
+                else:
+                    self.secrets.put(reference, response.secret)
             except SecretStoreError:
                 # The key already exists remotely. The response ID helps reconcile it.
                 raise ProviderFailure(request_id=response.request_id) from None
@@ -269,7 +286,7 @@ class ProvisioningWorker:
         with self.sessions.begin() as db:
             current = self._owned(db, job)
             if current is not None:
-                self.secrets.delete(self._reference(job))
+                self._delete_secret(db, self._reference(job))
                 if candidate is not None:
                     stored = db.get(ProjectCredential, job.attempt_id)
                     stored.status, stored.revoked_at = "revoked", self.clock()
@@ -319,14 +336,14 @@ class ProvisioningWorker:
                 ProjectCredential.project_id == job.project_id, ProjectCredential.status == "retiring",
             )).one()
         if (previous.space != job.target_space or previous.provider != "geniffy"
-                or previous.secret_ref != f"project-key/{previous.id}"):
+                or previous.secret_ref != f"{self.reference_prefix}{previous.id}"):
             raise ActivationRejected("The retiring credential does not match the approved project and reference.")
         if not self._confirm_revocation(job, previous.provider_key_id):
             return
         with self.sessions.begin() as db:
             current = self._owned(db, job)
             if current is not None:
-                self.secrets.delete(previous.secret_ref)
+                self._delete_secret(db, previous.secret_ref)
                 stored = db.get(ProjectCredential, previous.id)
                 stored.status, stored.revoked_at = "revoked", self.clock()
                 self._update(current, "ready")

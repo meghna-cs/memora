@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Activity, ArrowRight, ArrowUpRight, BookOpen, GitPullRequest, ShieldCheck, Network, Terminal, Database } from 'lucide-react';
+import { Activity, ArrowRight, ArrowUpRight, BookOpen, Boxes, GitPullRequest, ShieldCheck, Network, Terminal, Database } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import { date, label, refreshReviewOnReturn, send, useApi } from './api';
 import type { Benchmark, NativeResult, Project, Records, Retrievals, Status } from './api';
@@ -32,9 +32,9 @@ export function Overview({ project, base }: { project: Project; base: string }) 
   return <>
     <div className="command-hero">
       <div className="hero-copy">
-        <div className="hero-space"><span className="dot online" />{project.name} / {project.space}</div>
+        <div className="hero-space"><Boxes size={16} aria-hidden="true" />{project.name}</div>
         <h1>Overview</h1>
-        <p>Start with what your team already knows. Retrieve evidence, avoid repeated fixes, and pick up unfinished work.</p>
+        <p>Give every coding session a head start. Recall verified fixes, past decisions, and the next step in a handoff.</p>
         <Link className="button primary" to={dashboardPath('/memory?task=1')}><Terminal size={16} /> Start with project memory <ArrowRight size={15} /></Link>
       </div>
       <div className="flow" aria-label="Agent A saves to Geniffy, then Agent B retrieves">
@@ -51,15 +51,15 @@ export function Overview({ project, base }: { project: Project; base: string }) 
     </div></div>
     <div className="overview-grid">
       <div className="stack">
-      <Panel title="Recent engineering records" action={<Link to={dashboardPath('/memory')}>View all</Link>}>
+      <Panel title="Recent engineering records" action={<Link className="panel-link" to={dashboardPath('/memory')}>View all <ArrowUpRight size={14} aria-hidden="true" /></Link>}>
         <Feedback {...records} />{records.data && <RecordList items={records.data.items} />}
       </Panel>
-      <Panel title="Recent handoffs" action={<Link to={dashboardPath('/handoffs')}>Open handoffs</Link>}>
+      <Panel title="Recent handoffs" action={<Link className="panel-link" to={dashboardPath('/handoffs')}>Open handoffs <ArrowUpRight size={14} aria-hidden="true" /></Link>}>
         <Feedback {...handoffs} />{handoffs.data && <RecordList items={handoffs.data.items.slice(0, 4)} />}
       </Panel>
       </div>
       <div className="stack">
-      <Panel title="Retrieval activity" action={<Link to={dashboardPath('/analytics')}>Analytics</Link>}>
+      <Panel title="Retrieval activity" action={<Link className="panel-link" to={dashboardPath('/analytics')}>Analytics <ArrowUpRight size={14} aria-hidden="true" /></Link>}>
         <Feedback {...retrieval} empty={retrieval.data?.items.length === 0 ? 'No dashboard retrievals recorded.' : undefined} />
         <ul className="signal-list">{retrieval.data?.items.slice(0, 6).map((item) => <li key={item.id}>
           <Activity size={15} /><div><strong>{item.mode}</strong><small>{date(item.created_at)}</small></div>
@@ -74,16 +74,19 @@ export function Overview({ project, base }: { project: Project; base: string }) 
   </>;
 }
 
-function ProjectRow({ project, status, select, edit }: { project: Project; status?: Status; select: () => void; edit: () => void }) {
+function ProjectCard({ project, status, select, edit }: { project: Project; status?: Status; select: () => void; edit: () => void }) {
   const linked = project.space === status?.space && status.connected;
   const facts = useApi<NativeResult>(linked ? `/projects/${project.id}/facts` : null);
   const activity = useApi<NativeResult>(linked ? `/projects/${project.id}/activity` : null);
   const latest = activity.data?.sessions?.[0];
-  return <tr><td><strong>{project.name}</strong><small>{project.repository || 'Repository not configured'}</small></td>
-    <td><code>{project.space}</code></td><td><StatusTag value={linked ? 'connected' : project.credential_configured ? 'unavailable' : 'credential pending'} /></td>
-    <td>{facts.data?.total ?? '—'}</td><td>{latest ? latest.title || latest.subject || latest.tool || 'Coding session recorded' : '—'}</td>
-    <td><div className="actions"><button className="button small" onClick={select}>Select project</button>
-      <button className="button small" onClick={edit}>Edit project</button></div></td></tr>;
+  return <li className="project-card"><div className="project-card-head"><Boxes size={18} aria-hidden="true" />
+    <StatusTag value={linked ? 'connected' : project.credential_configured ? 'unavailable' : 'credential pending'} /></div>
+    <h3>{project.name}</h3><small>{project.repository || 'Repository not configured'}</small>
+    <dl className="kv"><dt>Geniffy space</dt><dd><code>{project.space}</code></dd>
+      <dt>Learned memories</dt><dd>{facts.data?.total ?? '—'}</dd>
+      <dt>Recent activity</dt><dd>{latest ? latest.title || latest.subject || latest.tool || 'Coding session recorded' : '—'}</dd></dl>
+    <div className="actions"><button className="button small" onClick={select}>Select project</button>
+      <button className="button small" onClick={edit}>Edit project</button></div></li>;
 }
 
 export function Projects({ projects, select, status }: { projects: Project[]; select: (id: string) => void; status?: Status }) {
@@ -95,11 +98,9 @@ export function Projects({ projects, select, status }: { projects: Project[]; se
       action={<button className="button primary" onClick={() => { setEditing(undefined); setOpen(true); }}>Register project</button>} />
       <Panel title="Project registry">
         {!projects.length && <Feedback empty="No projects are available." />}
-        {projects.length > 0 && <div className="table-scroll"><table><thead><tr>
-          {['Project / repository', 'Geniffy space', 'Connection health', 'Learned memories', 'Recent activity', 'Actions'].map((key) => <th key={key}>{key}</th>)}
-        </tr></thead><tbody>{projects.map((project) => <ProjectRow key={project.id} project={project} status={status}
-          select={() => select(project.id)} edit={() => { setEditing(project); setOpen(true); }} />)}</tbody></table></div>}
-        <p className="muted">Registering a repository does not configure a Geniffy credential for its space.</p>
+        {projects.length > 0 && <ul className="project-cards" aria-label="Registered projects">{projects.map((project) => <ProjectCard key={project.id} project={project} status={status}
+          select={() => select(project.id)} edit={() => { setEditing(project); setOpen(true); }} />)}</ul>}
+        <p className="muted panel-note">Configure a Geniffy credential separately to enable memory for a registered repository.</p>
         {!open && <ActionResult error="" notice={action.notice} />}
       </Panel>
       {open && <Dialog title={editing ? `Edit ${editing.name}` : 'Register a project'} close={() => setOpen(false)}>
@@ -128,25 +129,33 @@ export function Review({ base }: { base: string }) {
   const [item, setItem] = useState<NonNullable<NativeResult['items']>[number]>();
   const results = tab === 'queue' ? queue : decided;
   const entries = tab === 'queue' ? queue.data?.items : decided.data?.findings;
+  const evidenceTitle = item?.title || item?.statement || item?.text || item?.proposal || 'Review item';
+  const evidenceText = [item?.summary, item?.statement, item?.text, item?.proposal].find((value) => value && value !== evidenceTitle);
   return <>
-    <Heading title="Review Queue" subtitle="Inspect the real Geniffy queue for learned rules, attempts, and skills."
+    <Heading title="Review Queue" subtitle="Inspect draft lessons and past decisions before agents reuse them."
       action={<a className="button primary" href={reviewUrl} target="_blank" rel="noreferrer" onClick={() => refreshReviewOnReturn(base)}>Open Geniffy Review <ArrowRight size={15} /></a>} />
-    <div className="review-banner"><ShieldCheck size={20} /><div><strong>Review-first</strong><p>Geniffy controls whether draft lessons can reach agents.</p></div>
-      <StatusTag value={queue.data?.review_first === true ? 'enabled' : queue.data?.review_first === false ? 'off' : 'unavailable'} />
+    <div className="review-banner"><ShieldCheck size={20} /><div><strong>Review-first</strong><p>Authorized owners approve or reject draft lessons in Geniffy.</p></div>
+      <StatusTag value={queue.data?.review_first === true ? 'enabled' : queue.data?.review_first === false ? 'off' : queue.loading ? 'checking' : 'unavailable'} />
     </div>
     <Panel title={tab === 'queue' ? 'Geniffy queue' : 'Decided Geniffy findings'}>
       <div className="actions tabs"><button className="button" aria-pressed={tab === 'queue'} onClick={() => setTab('queue')}>Queue and drafts</button>
         <button className="button" aria-pressed={tab === 'decided'} onClick={() => setTab('decided')}>Approved and rejected findings</button></div>
       {tab === 'queue' && queue.data && <p className="muted">Waiting: {queue.data.waiting ?? '—'} · Drafts: {queue.data.drafts ?? '—'}</p>}
-      <Feedback {...results} empty={entries?.length === 0 ? 'Geniffy returned no items for this view.' : undefined} />
+      <Feedback {...results} empty={entries?.length === 0 ? tab === 'queue' ? 'No items are waiting for review.' : 'There are no review decisions yet.' : undefined} />
       <ul className="records">{entries?.map((entry, index) => <li className="native-row" key={entry.id ?? index}>
         <strong>{entry.title || entry.statement || entry.text || entry.proposal || `Review item ${entry.id ?? index + 1}`}</strong>
         <StatusTag value={entry.decision || entry.status || (tab === 'queue' ? 'queued' : 'decided')} />
         <button className="button small" onClick={() => setItem(entry)}>Inspect</button>
       </li>)}</ul>
-      <p className="muted">Use Geniffy Review to make decisions with an authorized owner account.</p>
     </Panel>
-    {item && <Dialog title="Geniffy evidence" close={() => setItem(undefined)}><pre className="output">{JSON.stringify(item, null, 2)}</pre></Dialog>}
+    {item && <Dialog title="Geniffy evidence" close={() => setItem(undefined)}>
+      <div className="review-evidence">
+        <h3>{evidenceTitle}</h3>
+        <StatusTag value={item.decision || item.status || 'unknown'} />
+        {evidenceText && <p>{evidenceText}</p>}
+        <details className="disclosure"><summary>View Geniffy response</summary><pre className="output">{JSON.stringify(item, null, 2)}</pre></details>
+      </div>
+    </Dialog>}
   </>;
 }
 
@@ -174,7 +183,6 @@ export function Analytics({ base }: { base: string }) {
       <div className="stat"><span>Average successful retrieval</span><strong>{telemetry.data?.average_ms == null ? '—' : `${telemetry.data.average_ms} ms`}</strong><small>{telemetry.data?.sample_size ?? '—'} successful calls in recent sample</small></div>
       <div className="stat"><span>Completed handoffs · recent</span><strong>{completed ?? '—'} / {handoffs.data?.items.length ?? '—'}</strong><small>From the latest Geniffy handoff records</small></div>
     </div>
-    <p className="muted">Live lookup adds network and retrieval latency. Fixture trials are deterministic comparisons. Manual trials are separately labelled and can capture independent agent runs.</p>
     <div className="grid-two">
       <Panel title="Engineering records by category"><Feedback {...stats} />
         <div className="bars">{counts.map(([key, count]) => <div key={key}>
@@ -208,7 +216,7 @@ export function Analytics({ base }: { base: string }) {
         <label>Notes<input name="notes" maxLength={1200} /></label>
         <button className="button primary" disabled={action.pending}>Record measurement</button><ActionResult {...action} />
       </form></Dialog>}
-    <Panel title="Benchmark comparisons"><Feedback {...benchmark} />
+    <Panel title="Benchmark comparisons" description="Compare deterministic fixture trials and manually recorded agent runs."><Feedback {...benchmark} />
       {!manual && <ActionResult error="" notice={action.notice} />}
       <div className="actions tabs">{(['all', 'automated fixture', 'manual'] as const).map((option) =>
         <button className="button small" key={option} aria-pressed={measurement === option} onClick={() => setMeasurement(option)}>{option}</button>)}</div>
@@ -235,13 +243,13 @@ export function Settings({ project, status, refresh }: { project?: Project; stat
   const current = Boolean(project && status.data?.space === project.space);
   const review = useApi<NativeResult>(current && status.data?.connected ? `/projects/${project?.id}/review` : null);
   return <>
-    <Heading title="Settings" subtitle="Project credentials and agent connections." action={<button className="button" onClick={refresh}>Check connection</button>} />
+    <Heading title="Settings" subtitle="Check the local demo’s provider connection and native agent setup." action={<button className="button" disabled={status.loading || status.refreshing} onClick={refresh}>Check connection</button>} />
     <div className="grid-two">
       <Panel title="Geniffy connection"><Feedback {...status} />
         <dl className="kv"><dt>Project</dt><dd>{project?.name ?? 'Unavailable'}</dd>
           <dt>Project space</dt><dd>{project?.space ?? 'Unavailable'}</dd>
           <dt>Credential</dt><dd>{project?.credential_configured ? 'Configured' : 'Not configured'}</dd>
-          <dt>Connection</dt><dd>{status.data?.connected && current ? 'Connected' : 'Unavailable'}</dd>
+          <dt>Connection</dt><dd><StatusTag value={status.data?.connected && current ? 'connected' : status.loading ? 'checking' : 'unavailable'} /></dd>
           <dt>Key expiry</dt><dd>{current && status.data?.expires_at ? `${status.data.expires_at} (${status.data.expiry_source})` : 'Unavailable'}</dd>
           <dt>Review-first</dt><dd>{review.data?.review_first === true ? 'On' : review.data?.review_first === false ? 'Off' : 'Unavailable'}</dd></dl>
         {status.data?.message && <Feedback error={status.data.message} />}

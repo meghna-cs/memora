@@ -1,6 +1,9 @@
 .env
 .env.*
 !.env.example
+/.mcp.json
+/.vscode/mcp.json
+/.aws/
 
 node_modules/
 dist/

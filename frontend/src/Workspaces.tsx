@@ -77,26 +77,29 @@ export function Workspaces({ account, demoAccess }: { account: DashboardAccount;
         </select></label>
         <div className="workspace-account"><small>{account.email}</small>{account.action}</div>
       </div>
-      <main id="workspace-content">
+      <main id="workspace-content" tabIndex={-1}>
         {account.error && <Feedback error={account.error} />}
         {workspaceId ? <>
-          <Link className="button small" to={workspacePath()}><ArrowLeft size={15} /> All workspaces</Link>
-          <Heading title={selected?.name ?? 'Workspace details'} subtitle="Workspace membership and settings."
-            action={canRename && <button className="button" onClick={() => setDialog('rename')}>Rename workspace</button>} />
+          {!projectId && <>
+            <Link className="breadcrumb-link" to={workspacePath()}><ArrowLeft size={15} /> All workspaces</Link>
+            <Heading title={selected?.name ?? 'Workspace details'} subtitle={membersPage ? 'Manage the people who can access this workspace.' : 'Projects in this workspace share access with its members.'}
+              action={canRename && <button className="button" onClick={() => setDialog('rename')}>Rename workspace</button>} />
+          </>}
           <Feedback {...detail} />
-          {selected && <nav aria-label="Workspace navigation" className="actions">
+          {selected && !projectId && <nav aria-label="Workspace navigation" className="actions section-nav">
             <NavLink className="button small" end to={workspacePath(selected.id)}>Workspace projects</NavLink>
             <NavLink className="button small" to={workspaceMembersPath(selected.id)}>Members and invitations</NavLink>
+            <StatusTag value={selected.role} />
           </nav>}
-          {selected && !projectId && !membersPage && <Panel title="Workspace information">
-            <dl className="kv"><dt>Your role</dt><dd><StatusTag value={selected.role} /></dd>
-              <dt>Created</dt><dd>{date(selected.created_at)}</dd><dt>Last updated</dt><dd>{date(selected.updated_at)}</dd></dl>
-          </Panel>}
           {selected && (membersPage ? <WorkspaceMembers key={selected.id} workspaceId={selected.id} role={selected.role} />
             : <WorkspaceProjects key={`${selected.id}/${projectId ?? ''}`} workspaceId={selected.id}
-              projectId={projectId} canManage={canRename} />)}
+              workspaceName={selected.name} projectId={projectId} canManage={canRename} />)}
+          {selected && !projectId && !membersPage && <details className="disclosure workspace-metadata">
+            <summary>Workspace information</summary>
+            <dl className="kv"><dt>Created</dt><dd>{date(selected.created_at)}</dd><dt>Last updated</dt><dd>{date(selected.updated_at)}</dd></dl>
+          </details>}
         </> : <>
-          <Heading title="Workspaces" subtitle="Create a workspace or choose one you belong to."
+          <Heading title="Workspaces" subtitle="Organize projects and give your team’s coding agents access to shared engineering memory."
             action={<button className="button primary" onClick={() => setDialog('create')}><Plus size={16} /> Create workspace</button>} />
           <Panel title="Your workspaces">
             <Feedback {...list} empty={list.data?.length === 0 ? 'You do not belong to any workspaces yet.' : undefined} />
@@ -107,7 +110,6 @@ export function Workspaces({ account, demoAccess }: { account: DashboardAccount;
             </li>)}</ul>}
           </Panel>
         </>}
-        <p className="muted">Existing demo projects remain in the local demo.</p>
       </main>
     </div>
     {(dialog === 'create' || (dialog === 'rename' && selected)) && <WorkspaceNameDialog

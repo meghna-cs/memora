@@ -10,6 +10,7 @@ from uuid import UUID
 from pydantic import SecretStr
 
 from .config import GENIFFY_KEY_PATTERN
+from .read_cache import ReadCache
 
 
 class SecretStore(Protocol):
@@ -58,6 +59,28 @@ class RenderProjectSecrets:
 
     def delete(self, reference: str) -> None:
         raise SecretStoreError()
+
+
+class HostedProjectSecrets:
+    """Resolve existing manually supplied keys and new worker-managed keys."""
+
+    def __init__(self, managed, *, legacy=None):
+        self.manual = RenderProjectSecrets()
+        self.managed = managed
+        self.legacy = legacy
+        self.reads = ReadCache()
+
+    def get(self, reference):
+        if reference.startswith("render-key/"):
+            return self.manual.get(reference)
+        if self.legacy is not None and reference.startswith("project-key/"):
+            return self.reads.get(reference, 10, lambda: self.legacy.get(reference))
+        return self.reads.get(reference, 10, lambda: self.managed.get(reference))
+
+    def close(self):
+        self.managed.close()
+        if self.legacy is not None:
+            self.legacy.close()
 
 
 class LocalMemorySecretStore:

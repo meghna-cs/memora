@@ -4,11 +4,11 @@ from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, HttpUrl, field_validator, model_validator
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from .geniffy import reject_sensitive
-from .models import Input, Short, User, WorkspaceProject, WorkspaceRole, utc_now
+from .models import Input, ProjectMcpToken, ProvisioningJob, Short, User, WorkspaceProject, WorkspaceRole, utc_now
 from .project_provisioning import ProjectProvisioner, enqueue_provisioning
 from .workspaces import lock_workspace, member_workspace, uuid_slug
 
@@ -53,6 +53,8 @@ class WorkspaceProjectView(BaseModel):
     archived_at: datetime | None
     provider_status: Literal["pending_provisioning", "ready"]
     memory_configured: bool = False
+    mcp_available: bool = False
+    memory_setup: Literal["waiting", "retrying", "needs_attention"] | None = None
 
     @field_validator("created_at", "updated_at", "archived_at")
     @classmethod
@@ -74,13 +76,15 @@ def require_project_manager(access: WorkspaceAccess):
 
 
 def workspace_project_router(session, current_user, provisioner: ProjectProvisioner, *,
-                             configured_projects=None, hosted_memory=False):
+                             configured_projects=None, hosted_memory=False, project_mcp=False,
+                             automatic_memory=False):
     router = APIRouter(prefix="/api/workspaces/{workspace_id}/projects", tags=["workspace projects"])
 
     def view(project, configured):
         result = WorkspaceProjectView.model_validate(project)
         if project.id in configured:
             result.memory_configured = True
+            result.mcp_available = project_mcp
             if hosted_memory:
                 result.provider_status = "ready"
         return result
@@ -134,7 +138,15 @@ def workspace_project_router(session, current_user, provisioner: ProjectProvisio
 
     @router.get("/{project_id}", response_model=WorkspaceProjectView, response_model_exclude_defaults=True)
     def get_project(project: WorkspaceProject = Depends(project_access), db: Session = Depends(session)):
-        return views(db, [project])[0]
+        result = views(db, [project])[0]
+        if automatic_memory and not result.memory_configured and project.archived_at is None:
+            status = db.scalar(select(ProvisioningJob.status).where(ProvisioningJob.project_id == project.id)
+                               .order_by(ProvisioningJob.created_at.desc(), ProvisioningJob.id.desc()).limit(1))
+            result.memory_setup = {
+                "retryable_failure": "retrying", "operator_review": "needs_attention",
+                "permanently_failed": "needs_attention", "ready": "needs_attention",
+            }.get(status, "waiting")
+        return result
 
     @router.patch("/{project_id}", response_model=WorkspaceProjectView, response_model_exclude_defaults=True)
     def edit_project(data: EditWorkspaceProject, project: WorkspaceProject = Depends(managed_project),
@@ -152,6 +164,9 @@ def workspace_project_router(session, current_user, provisioner: ProjectProvisio
     def archive_project(project: WorkspaceProject = Depends(managed_project), db: Session = Depends(session)):
         if project.archived_at is None:
             project.archived_at = utc_now()
+            db.execute(update(ProjectMcpToken).where(ProjectMcpToken.project_id == project.id,
+                                                     ProjectMcpToken.revoked_at.is_(None))
+                       .values(revoked_at=project.archived_at))
             db.commit()
         return views(db, [project])[0]
 

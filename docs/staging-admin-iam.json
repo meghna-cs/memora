@@ -1,0 +1,93 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "DenyWithoutMfa",
+      "Effect": "Deny",
+      "Action": "*",
+      "Resource": "*",
+      "Condition": {"BoolIfExists": {"aws:MultiFactorAuthPresent": "false"}}
+    },
+    {
+      "Sid": "DenyUnrelatedActions",
+      "Effect": "Deny",
+      "NotAction": [
+        "cloudshell:CreateEnvironment", "cloudshell:CreateSession", "cloudshell:GetEnvironmentStatus",
+        "cloudshell:StartEnvironment", "cloudshell:PutCredentials",
+        "iam:ChangePassword", "iam:GetAccountPasswordPolicy", "kms:DescribeKey", "kms:GetKeyPolicy",
+        "sts:GetCallerIdentity", "sts:AssumeRole"
+      ],
+      "Resource": "*"
+    },
+    {
+      "Sid": "DenyRegionalOperationsOutsideSingapore",
+      "Effect": "Deny",
+      "Action": ["cloudshell:*", "kms:*", "sts:AssumeRole"],
+      "Resource": "*",
+      "Condition": {"StringNotEqualsIfExists": {"aws:RequestedRegion": "ap-southeast-1"}}
+    },
+    {
+      "Sid": "DenyAssumingAnyOtherRole",
+      "Effect": "Deny",
+      "Action": "sts:AssumeRole",
+      "NotResource": "arn:aws:iam::<STAGING_AWS_ACCOUNT_ID>:role/MemoraStagingCanary"
+    },
+    {
+      "Sid": "DenyOtherCloudShellEnvironments",
+      "Effect": "Deny",
+      "Action": ["cloudshell:CreateSession", "cloudshell:GetEnvironmentStatus", "cloudshell:StartEnvironment", "cloudshell:PutCredentials"],
+      "NotResource": "<STAGING_CLOUDSHELL_ENVIRONMENT_ARN>"
+    },
+    {
+      "Sid": "DenyInspectingOtherKeys",
+      "Effect": "Deny",
+      "Action": "kms:*",
+      "NotResource": "<STAGING_KMS_KEY_ARN>"
+    },
+    {
+      "Sid": "DenyChangingOtherPasswords",
+      "Effect": "Deny",
+      "Action": "iam:ChangePassword",
+      "NotResource": "arn:aws:iam::<STAGING_AWS_ACCOUNT_ID>:user/memora-staging-admin"
+    },
+    {
+      "Sid": "CreateSingaporeCloudShellEnvironment",
+      "Effect": "Allow",
+      "Action": "cloudshell:CreateEnvironment",
+      "Resource": "*"
+    },
+    {
+      "Sid": "UseApprovedSingaporeCloudShellEnvironment",
+      "Effect": "Allow",
+      "Action": [
+        "cloudshell:CreateSession", "cloudshell:GetEnvironmentStatus",
+        "cloudshell:StartEnvironment", "cloudshell:PutCredentials"
+      ],
+      "Resource": "<STAGING_CLOUDSHELL_ENVIRONMENT_ARN>"
+    },
+    {
+      "Sid": "ChangeOwnConsolePassword",
+      "Effect": "Allow",
+      "Action": "iam:ChangePassword",
+      "Resource": "arn:aws:iam::<STAGING_AWS_ACCOUNT_ID>:user/memora-staging-admin"
+    },
+    {
+      "Sid": "ReadAccountPasswordRules",
+      "Effect": "Allow",
+      "Action": "iam:GetAccountPasswordPolicy",
+      "Resource": "*"
+    },
+    {
+      "Sid": "InspectStagingKey",
+      "Effect": "Allow",
+      "Action": ["kms:DescribeKey", "kms:GetKeyPolicy"],
+      "Resource": "<STAGING_KMS_KEY_ARN>"
+    },
+    {
+      "Sid": "AssumeSyntheticCanaryForStagingVerification",
+      "Effect": "Allow",
+      "Action": "sts:AssumeRole",
+      "Resource": "arn:aws:iam::<STAGING_AWS_ACCOUNT_ID>:role/MemoraStagingCanary"
+    }
+  ]
+}

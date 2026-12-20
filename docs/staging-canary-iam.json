@@ -1,0 +1,98 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "DenyUnrelatedActions",
+      "Effect": "Deny",
+      "NotAction": ["sts:GetCallerIdentity", "secretsmanager:CreateSecret", "secretsmanager:DescribeSecret", "secretsmanager:GetSecretValue", "secretsmanager:DeleteSecret", "kms:GenerateDataKey", "kms:Decrypt"],
+      "Resource": "*"
+    },
+    {
+      "Sid": "DenyOtherSecretNamespaces",
+      "Effect": "Deny",
+      "Action": "secretsmanager:*",
+      "NotResource": "arn:aws:secretsmanager:ap-southeast-1:<STAGING_AWS_ACCOUNT_ID>:secret:memora/staging/canary/*"
+    },
+    {
+      "Sid": "DenyOtherKmsKeys",
+      "Effect": "Deny",
+      "Action": "kms:*",
+      "NotResource": "<STAGING_KMS_KEY_ARN>"
+    },
+    {
+      "Sid": "DenyKmsOutsideRegionalSecretsManager",
+      "Effect": "Deny",
+      "Action": ["kms:GenerateDataKey", "kms:Decrypt"],
+      "Resource": "<STAGING_KMS_KEY_ARN>",
+      "Condition": {"StringNotEqualsIfExists": {"kms:ViaService": "secretsmanager.ap-southeast-1.amazonaws.com"}}
+    },
+    {
+      "Sid": "DenyKmsOutsideCanaryEncryptionContext",
+      "Effect": "Deny",
+      "Action": ["kms:GenerateDataKey", "kms:Decrypt"],
+      "Resource": "<STAGING_KMS_KEY_ARN>",
+      "Condition": {"StringNotLikeIfExists": {"kms:EncryptionContext:SecretARN": "arn:aws:secretsmanager:ap-southeast-1:<STAGING_AWS_ACCOUNT_ID>:secret:memora/staging/canary/*"}}
+    },
+    {
+      "Sid": "DenyCreationUsingAnyOtherKey",
+      "Effect": "Deny",
+      "Action": "secretsmanager:CreateSecret",
+      "Resource": "*",
+      "Condition": {"StringNotEqualsIfExists": {"secretsmanager:KmsKeyArn": "<STAGING_KMS_KEY_ARN>"}}
+    },
+    {
+      "Sid": "DenyReplicaCreation",
+      "Effect": "Deny",
+      "Action": "secretsmanager:CreateSecret",
+      "Resource": "*",
+      "Condition": {"Null": {"secretsmanager:AddReplicaRegions": "false"}}
+    },
+    {
+      "Sid": "DenyForceDelete",
+      "Effect": "Deny",
+      "Action": "secretsmanager:DeleteSecret",
+      "Resource": "*",
+      "Condition": {"Bool": {"secretsmanager:ForceDeleteWithoutRecovery": "true"}}
+    },
+    {
+      "Sid": "DenyOtherRecoveryWindows",
+      "Effect": "Deny",
+      "Action": "secretsmanager:DeleteSecret",
+      "Resource": "*",
+      "Condition": {"NumericNotEqualsIfExists": {"secretsmanager:RecoveryWindowInDays": 7}}
+    },
+    {
+      "Sid": "CreateStagingCanarySecrets",
+      "Effect": "Allow",
+      "Action": "secretsmanager:CreateSecret",
+      "Resource": "arn:aws:secretsmanager:ap-southeast-1:<STAGING_AWS_ACCOUNT_ID>:secret:memora/staging/canary/*",
+      "Condition": {
+        "StringEquals": {"secretsmanager:KmsKeyArn": "<STAGING_KMS_KEY_ARN>"},
+        "StringLike": {"secretsmanager:Name": "memora/staging/canary/*"}
+      }
+    },
+    {
+      "Sid": "ReadStagingCanarySecrets",
+      "Effect": "Allow",
+      "Action": ["secretsmanager:DescribeSecret", "secretsmanager:GetSecretValue"],
+      "Resource": "arn:aws:secretsmanager:ap-southeast-1:<STAGING_AWS_ACCOUNT_ID>:secret:memora/staging/canary/*"
+    },
+    {
+      "Sid": "ScheduleStagingProjectSecretDeletion",
+      "Effect": "Allow",
+      "Action": "secretsmanager:DeleteSecret",
+      "Resource": "arn:aws:secretsmanager:ap-southeast-1:<STAGING_AWS_ACCOUNT_ID>:secret:memora/staging/canary/*",
+      "Condition": {"NumericEquals": {"secretsmanager:RecoveryWindowInDays": 7}}
+    },
+    {
+      "Sid": "UseStagingKeyThroughSecretsManager",
+      "Effect": "Allow",
+      "Action": ["kms:GenerateDataKey", "kms:Decrypt"],
+      "Resource": "<STAGING_KMS_KEY_ARN>",
+      "Condition": {
+        "StringEquals": {"kms:ViaService": "secretsmanager.ap-southeast-1.amazonaws.com"},
+        "StringLike": {"kms:EncryptionContext:SecretARN": "arn:aws:secretsmanager:ap-southeast-1:<STAGING_AWS_ACCOUNT_ID>:secret:memora/staging/canary/*"}
+      }
+    }
+  ]
+}

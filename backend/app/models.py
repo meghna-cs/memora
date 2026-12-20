@@ -4,7 +4,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 from sqlalchemy import (
-    JSON, BigInteger, CheckConstraint, DateTime, ForeignKey, ForeignKeyConstraint, Index, MetaData, String,
+    JSON, BigInteger, CheckConstraint, DateTime, ForeignKey, ForeignKeyConstraint, Index, LargeBinary, MetaData, String,
     UniqueConstraint, Uuid, text,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
@@ -194,6 +194,7 @@ class ProvisioningJob(Base):
     attempt_number: Mapped[int] = mapped_column(default=0)
     attempt_id: Mapped[str | None] = mapped_column(Uuid(as_uuid=False), unique=True)
     provider_key_name: Mapped[str | None] = mapped_column(String(100), unique=True)
+    secret_backend: Mapped[str | None] = mapped_column(String(20))
     last_error_code: Mapped[str | None] = mapped_column(String(32))
     last_error_message: Mapped[str | None] = mapped_column(String(200))
     provider_request_id: Mapped[str | None] = mapped_column(String(100))
@@ -232,6 +233,25 @@ class ProjectCredential(Base):
     status: Mapped[str] = mapped_column(String(16))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class ProjectSecret(Base):
+    __tablename__ = "project_secret"
+
+    reference: Mapped[str] = mapped_column(String(48), primary_key=True)
+    ciphertext: Mapped[bytes] = mapped_column(LargeBinary)
+
+
+class ProjectMcpToken(Base):
+    __tablename__ = "project_mcp_token"
+
+    id: Mapped[str] = mapped_column(Uuid(as_uuid=False), primary_key=True)
+    token_digest: Mapped[str] = mapped_column(String(64), unique=True)
+    session_digest: Mapped[str] = mapped_column(ForeignKey("user_session.token_hash", ondelete="CASCADE"), index=True)
+    project_id: Mapped[str] = mapped_column(ForeignKey("workspace_project.id"), index=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    connected_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class Input(BaseModel):

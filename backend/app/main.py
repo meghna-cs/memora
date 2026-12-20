@@ -13,6 +13,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import JSONResponse
+from fastapi.routing import APIRoute
 from sqlalchemy import select, text
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
@@ -23,14 +24,17 @@ from .auth import Authentication
 from .feature_workflows import WorkflowInput, as_memory
 from .config import PROJECT_PATTERN, Settings
 from .database import DatabaseSchemaError, create_database_engine, initialize_database, log_database_failure
+from .encrypted_secrets import EncryptedProjectSecrets
 from .geniffy import Geniffy, SECRET, redact, reject_sensitive
 from .models import (
     Benchmark, BenchmarkInput, Category, Correction, Cue, HandoffInput, MemoryInput, Project, ProjectInput,
     ProjectMetadata, Retrieval,
 )
 from .providers import HackathonProviders, ProjectMemory, ProjectProviders, WorkspaceProviders
-from .provider_secrets import RenderProjectSecrets
+from .provider_secrets import HostedProjectSecrets, RenderProjectSecrets
 from .project_provisioning import PendingGeniffyProvisioner
+from .project_mcp import project_mcp_router
+from .vault_secrets import VaultProjectSecrets
 from .workspace_projects import workspace_project_router
 from .workspace_memory import workspace_memory_router
 from .workspaces import workspace_router
@@ -54,8 +58,21 @@ def create_app(settings=None, *, transport=None, providers: ProjectProviders | N
     engine = create_database_engine(settings.database_url)
     auth = Authentication(engine, settings)
     hackathon = HackathonProviders(settings.hackathon_project_keys, transport=transport) if settings.hackathon_demo else None
-    hosted_memory = settings.workspace_memory_store == "render-env"
-    workspace_providers = WorkspaceProviders(RenderProjectSecrets(), transport=transport) if hosted_memory else hackathon
+    hosted_memory = bool(settings.workspace_memory_store)
+    project_secrets = RenderProjectSecrets()
+    if settings.workspace_memory_store == "vault":
+        project_secrets = HostedProjectSecrets(VaultProjectSecrets(
+            settings.vault_address, settings.vault_mount, "production", settings.vault_runtime_token,
+        ))
+    elif settings.workspace_memory_store == "postgres-encrypted":
+        managed = EncryptedProjectSecrets(engine, settings.project_store_key)
+        legacy = None
+        if settings.vault_runtime_token.get_secret_value():
+            legacy = VaultProjectSecrets(settings.vault_address, settings.vault_mount, "production",
+                                         settings.vault_runtime_token)
+        project_secrets = HostedProjectSecrets(managed, legacy=legacy)
+    workspace_providers = WorkspaceProviders(project_secrets, transport=transport) if hosted_memory else hackathon
+    project_mcp = bool(settings.mcp_signing_key.get_secret_value())
     delivery = (InvitationDelivery(settings.invitation_from, settings.resend_api_key, transport=invitation_transport)
                 if settings.invitation_from else None)
     demo = settings.profile == "demo"
@@ -84,6 +101,8 @@ def create_app(settings=None, *, transport=None, providers: ProjectProviders | N
             providers.close()
             if workspace_providers is not None:
                 workspace_providers.close()
+            if isinstance(project_secrets, HostedProjectSecrets):
+                project_secrets.close()
             engine.dispose()
 
     app = FastAPI(title="MEMORA", lifespan=lifespan, docs_url=None if web else "/docs",
@@ -99,8 +118,10 @@ def create_app(settings=None, *, transport=None, providers: ProjectProviders | N
     @app.middleware("http")
     async def prevent_cross_origin_writes(request: Request, next_call):
         api_request = request.url.path.startswith("/api/")
+        native_mcp = project_mcp and request.method == "POST" and request.url.path.startswith("/api/mcp/")
         if (api_request and request.method not in {"GET", "HEAD", "OPTIONS"}
-                and request.headers.get("origin") != settings.frontend_origin):
+                and request.headers.get("origin") != settings.frontend_origin
+                and not (native_mcp and "origin" not in request.headers)):
             return JSONResponse({"detail": "This origin cannot change MEMORA records."}, status_code=403,
                                 headers={"Cache-Control": "no-store"})
         response = await next_call(request)
@@ -125,8 +146,10 @@ def create_app(settings=None, *, transport=None, providers: ProjectProviders | N
 
     if web is not None:
         @app.exception_handler(SQLAlchemyError)
-        async def database_error(_request, error):
-            log_database_failure(error, phase="request", stage="database_operation")
+        async def database_error(request, error):
+            route = request.scope.get("route")
+            log_database_failure(error, phase="request", stage="database_operation",
+                                 route=route.name if isinstance(route, APIRoute) else None)
             return JSONResponse({"detail": "MEMORA database unavailable."}, status_code=503,
                                 headers={"Cache-Control": "no-store"})
 
@@ -444,10 +467,14 @@ def create_app(settings=None, *, transport=None, providers: ProjectProviders | N
     app.include_router(workspace_members_router(session, auth.current_user, settings, delivery, auth.rate_limit))
     app.include_router(workspace_project_router(session, auth.current_user, PendingGeniffyProvisioner(),
                                                configured_projects=workspace_providers.configured_projects
-                                               if workspace_providers else None, hosted_memory=hosted_memory))
+                                               if workspace_providers else None, hosted_memory=hosted_memory,
+                                               project_mcp=project_mcp,
+                                               automatic_memory=settings.workspace_memory_store in {"vault", "postgres-encrypted"}))
     if workspace_providers is not None:
         app.include_router(workspace_memory_router(sessionmaker(engine), auth.current_user, workspace_providers,
                                                    loopback_only=not hosted_memory))
+        if project_mcp:
+            app.include_router(project_mcp_router(auth, sessionmaker(engine), workspace_providers, settings))
     app.include_router(protected)
     if web is not None:
         app.mount("/", web, name="web")

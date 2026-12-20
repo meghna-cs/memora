@@ -1,5 +1,5 @@
 # Run from a Windows Docker Desktop workstation with both images cached locally.
-param([switch]$RenderProbe)
+param([switch]$RenderProbe, [switch]$ProjectMemoryRollback)
 
 $ErrorActionPreference = 'Stop'
 $run = 'memora-tls-smoke-' + [guid]::NewGuid().ToString('N').Substring(0, 10)
@@ -15,8 +15,13 @@ $environment = @('-e', 'MEMORA_LOAD_DOTENV=0', '-e', 'MEMORA_PROFILE=service',
     '-e', 'MEMORA_WEB_DIST=/app/web', '-e', 'FRONTEND_ORIGIN=https://127.0.0.1:8443',
     '-e', "DATABASE_URL=$dsn")
 $webEnvironment = $environment
-if ($RenderProbe) {
+$image = if ($ProjectMemoryRollback) { 'memora-rollback-0008-local' } else { 'memora-pilot' }
+if ($RenderProbe -or $ProjectMemoryRollback) {
     $webEnvironment = $environment -replace 'FRONTEND_ORIGIN=https://127.0.0.1:8443', 'FRONTEND_ORIGIN=https://memora-smoke.test'
+}
+if ($ProjectMemoryRollback) {
+    $webDsn = $dsn.Replace('://memora_smoke@', '://memora_rollback_web@').Replace('/client.', '/rollback-web.')
+    $webEnvironment = $webEnvironment -replace '^DATABASE_URL=.*$', "DATABASE_URL=$webDsn"
 }
 
 function Invoke-SmokeDocker {
@@ -26,7 +31,7 @@ function Invoke-SmokeDocker {
 
 $createdNetwork = $createdVolume = $createdPg = $createdWeb = $false
 try {
-    Invoke-SmokeDocker image inspect --format '{{.Id}}' postgres:16 memora-pilot
+    Invoke-SmokeDocker image inspect --format '{{.Id}}' postgres:16 $image
     Invoke-SmokeDocker network create --internal $network | Out-Null
     $createdNetwork = $true
     Invoke-SmokeDocker volume create $tls | Out-Null
@@ -51,10 +56,11 @@ extendedKeyUsage=serverAuth'
 issue web 127.0.0.1 'subjectAltName=IP:127.0.0.1
 extendedKeyUsage=serverAuth'
 issue client memora_smoke 'extendedKeyUsage=clientAuth'
-printf '%s\n' 'local all all trust' 'hostssl memora_smoke memora_smoke all cert' > "$t/pg_hba.conf"
+issue rollback-web memora_rollback_web 'extendedKeyUsage=clientAuth'
+printf '%s\n' 'local all all trust' 'hostssl memora_smoke memora_smoke,memora_rollback_web all cert' > "$t/pg_hba.conf"
 chmod 644 "$t"/*.crt "$t/pg_hba.conf"
 chown postgres "$t/postgres.key"
-chown 10001 "$t/web.key" "$t/client.key"
+chown 10001 "$t/web.key" "$t/client.key" "$t/rollback-web.key"
 '@
     $certificates | docker @dockerArgs run --rm -i --pull=never --network none --user 0:0 --mount $mount --entrypoint sh postgres:16 -c "tr -d '\r' | sh -eu"
     if ($LASTEXITCODE -ne 0) { throw 'Disposable TLS setup failed.' }
@@ -76,9 +82,25 @@ chown 10001 "$t/web.key" "$t/client.key"
     if (-not $dbReady) { throw 'Disposable PostgreSQL did not become ready.' }
 
     # A connection with the temporary client certificate must be encrypted.
-    Invoke-SmokeDocker run --rm --pull=never --network $network --mount "$mount,readonly" @environment memora-pilot python -m alembic upgrade head
-    Invoke-SmokeDocker run --rm --pull=never --network $network --mount "$mount,readonly" @environment memora-pilot python -m alembic current
-    if ($RenderProbe) {
+    Invoke-SmokeDocker run --rm --pull=never --network $network --mount "$mount,readonly" @environment $image python -m alembic upgrade head
+    Invoke-SmokeDocker run --rm --pull=never --network $network --mount "$mount,readonly" @environment $image python -m alembic current
+    if ($ProjectMemoryRollback) {
+        @'
+CREATE ROLE memora_rollback_web LOGIN;
+GRANT CONNECT ON DATABASE memora_smoke TO memora_rollback_web;
+GRANT USAGE ON SCHEMA public TO memora_rollback_web;
+GRANT SELECT ON public.alembic_version, public.project_credential, public.project_secret TO memora_rollback_web;
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.app_user, public.user_session, public.workspace,
+    public.workspace_membership, public.workspace_invitation, public.workspace_project, public.provisioning_job
+    TO memora_rollback_web;
+GRANT SELECT, INSERT ON public.project_mcp_token TO memora_rollback_web;
+GRANT UPDATE (revoked_at, connected_at) ON public.project_mcp_token TO memora_rollback_web;
+'@ | docker @dockerArgs exec -i $pg psql -X -q -v ON_ERROR_STOP=1 -U memora_smoke -d memora_smoke
+        if ($LASTEXITCODE -ne 0) { throw 'Disposable runtime grants failed.' }
+        Invoke-SmokeDocker run -d --pull=never --name $web --network $network --mount "$mount,readonly" `
+            @webEnvironment -e 'PORT=10000' -e 'MEMORA_SMOKE_RENDER_PROBE=1' `
+            -e 'MEMORA_WORKSPACE_MEMORY_STORE=postgres-encrypted' $image | Out-Null
+    } elseif ($RenderProbe) {
         $appSource = Join-Path (Split-Path -Parent $PSScriptRoot) 'backend/app'
         Invoke-SmokeDocker run -d --pull=never --name $web --network $network --mount "$mount,readonly" `
             --mount "type=bind,source=$appSource,target=/app/backend/app,readonly" `
@@ -136,6 +158,11 @@ else:
 '@
     $probe | docker @dockerArgs exec -i $web python -B -
     if ($LASTEXITCODE -ne 0) { throw 'Hosted HTTPS smoke probe failed.' }
+    if ($ProjectMemoryRollback) {
+        Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'verify-project-memory-rollback.py') |
+            docker @dockerArgs exec -i -e "MEMORA_ROLLBACK_FIXTURE_OWNER_DSN=$dsn" $web python -B -
+        if ($LASTEXITCODE -ne 0) { throw 'Project Memory rollback verification failed.' }
+    }
 } finally {
     if ($createdWeb) { docker @dockerArgs rm -f $web | Out-Null }
     if ($createdPg) { docker @dockerArgs rm -f $pg | Out-Null }

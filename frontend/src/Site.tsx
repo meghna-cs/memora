@@ -15,7 +15,7 @@ function ProtectedDashboard({ workspaces = false }: { workspaces?: boolean }) {
   const navigate = useNavigate();
   const [signingOut, setSigningOut] = useState(false);
   const [logoutError, setLogoutError] = useState('');
-  if (auth.user === undefined) return <p role="status">Checking your session…</p>;
+  if (auth.user === undefined) return <p className="dashboard-loading" role="status">Checking your session…</p>;
   if (!auth.user) return <Navigate to="/login" replace state={{ next: location.pathname + location.search }} />;
   const logout = async () => {
     setSigningOut(true);
@@ -29,7 +29,7 @@ function ProtectedDashboard({ workspaces = false }: { workspaces?: boolean }) {
       setSigningOut(false);
     }
   };
-  const action = <button className="public-button public-secondary" type="button" disabled={signingOut}
+  const action = <button className="button small" type="button" disabled={signingOut}
     onClick={() => void logout()}>{signingOut ? 'Signing out…' : 'Sign out'}</button>;
   const account = { email: auth.user.email, action, error: logoutError };
 
@@ -37,7 +37,7 @@ function ProtectedDashboard({ workspaces = false }: { workspaces?: boolean }) {
     ? <Navigate to={workspacePath()} replace /> : <PublicUnavailable account={account} />;
   return <QueryContext.Provider value={{ spaces: {}, access: { userId: auth.user.id,
     authorizationVersion: workspaces ? 'workspaces' : 'demo-owner' } }}>
-    <Suspense fallback={<p role="status">Opening dashboard…</p>}>
+    <Suspense fallback={<p className="dashboard-loading" role="status">Opening dashboard…</p>}>
       {workspaces ? <Workspaces account={account} demoAccess={auth.user.demo_access} /> : <Dashboard account={account} />}
     </Suspense>
   </QueryContext.Provider>;

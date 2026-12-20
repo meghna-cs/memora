@@ -50,10 +50,11 @@ def valid_id(value):
 
 
 class GeniffyProvisioning:
-    def __init__(self, operator_key: SecretStr, *, transport=None):
+    def __init__(self, operator_key: SecretStr, *, transport=None, automatic=False):
         if not KEY.fullmatch(operator_key.get_secret_value()):
             raise ValueError("A valid worker Geniffy credential is required.")
         self._operator = operator_key
+        self._automatic = automatic
         self._client = httpx.Client(base_url=ORIGIN, timeout=TIMEOUT, follow_redirects=False,
                                     trust_env=False, transport=transport)
 
@@ -97,10 +98,16 @@ class GeniffyProvisioning:
         if (not TARGET.fullmatch(space)
                 or external_id != f"memora-bootstrap-{UUID(hex=space.removeprefix('memora-wp-'))}"):
             raise ProviderFailure()
-        data, trace = self._request("POST", "/v1/memories", space, status=201, body={
+        body = {
             "title": "MEMORA space initialization", "text": "MEMORA initialized this project memory space.",
             "external_id": external_id, "labels": {"memora_app": "provisioning"},
-        })
+        }
+        if self._automatic:
+            identity, trace = self._request("GET", "/v1/timezone", space, status=200, params={"space": space})
+            if identity.get("space") != space or self.list_keys(space):
+                raise ProviderFailure(request_id=trace)
+            body["space"] = space
+        data, trace = self._request("POST", "/v1/memories", space, status=201, body=body)
         source = data.get("source")
         if type(source) is not dict or not isinstance(source.get("id"), str) or not SOURCE_ID.fullmatch(source["id"]):
             raise ProviderFailure(request_id=trace)

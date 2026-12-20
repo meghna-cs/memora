@@ -47,6 +47,26 @@ test('stale data survives background refresh failure until expiry', async () => 
   expect(cache.snapshot(row).data).toEqual(['new']);
 });
 
+test('navigation refreshes only the shell while focus can refresh stale page reads', async () => {
+  let time = 0;
+  const cache = new QueryCache(() => time);
+  const registry = cache.entry('/projects', scope)!;
+  const page = cache.entry(path, scope)!;
+  const calls = { registry: 0, page: 0 };
+  const loadRegistry = async () => ++calls.registry;
+  const loadPage = async () => ++calls.page;
+  cache.subscribe(registry, () => {});
+  cache.subscribe(page, () => {});
+  await Promise.all([cache.ensure(registry, loadRegistry), cache.ensure(page, loadPage)]);
+  time = 30_000;
+  cache.refreshStale((key) => key === '/projects');
+  await cache.ensure(registry, loadRegistry);
+  expect(calls).toEqual({ registry: 2, page: 1 });
+  cache.refreshStale();
+  await cache.ensure(page, loadPage);
+  expect(calls).toEqual({ registry: 2, page: 2 });
+});
+
 test('invalidation removes deleted items before rereading and ignores an outdated response', async () => {
   const cache = new QueryCache();
   const row = cache.entry(path, scope)!;
@@ -75,7 +95,7 @@ test('confirmed authorization failure clears only protected data', async () => {
   const local = cache.entry('/projects/memora/benchmarks', scope)!;
   for (const entry of [row, related, local]) await cache.ensure(entry, async () => ['loaded']);
   await cache.ensure(row, async () => { throw new ApiError('Denied', 403); }, true);
-  expect(cache.snapshot(row)).toEqual({ loading: false, error: 'Denied', data: undefined });
+  expect(cache.snapshot(row)).toEqual({ loading: false, error: 'Denied', errorStatus: 403, data: undefined });
   expect(cache.snapshot(related).data).toBeUndefined();
   expect(cache.snapshot(local).data).toEqual(['loaded']);
 });
@@ -93,7 +113,7 @@ test('membership loss clears cached roster and projects for the affected workspa
   await cache.ensure(workspace, async () => { throw new ApiError('Workspace not found.', 404); }, true);
   finish(['obsolete']);
   await olderProjectRead;
-  expect(cache.snapshot(workspace)).toEqual({ loading: false, error: 'Workspace not found.', data: undefined });
+  expect(cache.snapshot(workspace)).toEqual({ loading: false, error: 'Workspace not found.', errorStatus: 404, data: undefined });
   expect(cache.snapshot(members).data).toBeUndefined();
   expect(cache.snapshot(projects).data).toBeUndefined();
   expect(cache.snapshot(unrelated).data).toEqual(['loaded']);

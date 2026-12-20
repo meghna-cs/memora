@@ -59,11 +59,14 @@ def test_database_configuration_refuses_invalid_urls_without_echoing_them(url):
 
 def test_postgresql_uses_psycopg_and_skips_sqlite_options(monkeypatch):
     monkeypatch.setattr(database, "create_engine", lambda url, **options: (url, options))
+    listeners = []
+    monkeypatch.setattr(database.event, "listen", lambda _, event, callback: listeners.append((event, callback)))
     url, options = database.create_database_engine("postgres://user:pass@localhost/memora")
     assert url.drivername == "postgresql+psycopg" and url.database == "memora"
     assert options["pool_pre_ping"] is True and options["hide_parameters"] is True
     assert options["connect_args"] == {"connect_timeout": 5}
     assert (options["pool_size"], options["max_overflow"], options["pool_timeout"]) == (3, 2, 5)
+    assert listeners == [("handle_error", database.record_denied_statement)]
     ddl = str(CreateTable(Benchmark.__table__).compile(dialect=postgresql.dialect()))
     assert "uq_benchmark_project_id_trial_condition" in ddl
     assert "fk_benchmark_project_id_project" in ddl

@@ -84,7 +84,9 @@ class Authentication:
         return hashlib.sha256(token.encode()).hexdigest() if TOKEN.fullmatch(token) else None
 
     def current_user(self, request: Request) -> User:
-        digest = self.session_hash(request)
+        return self.user_for_session(self.session_hash(request))
+
+    def user_for_session(self, digest) -> User:
         if digest:
             with Session(self.engine) as db:
                 user = db.scalar(select(User).join(UserSession).where(

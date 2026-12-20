@@ -100,6 +100,7 @@ test('mobile workspace, project dialog, workflow submission, and safe deletion',
   await page.goto('/app');
   await expect(page.getByRole('heading', { name: 'Overview' })).toBeVisible();
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
+  await expect(page.getByRole('button', { name: 'Sign out' })).toBeVisible();
   await page.screenshot({ path: info.outputPath('mobile-overview.png'), fullPage: true });
   await page.getByRole('link', { name: 'Start with project memory' }).click();
   await expect(page.getByLabel('Task or error')).toBeFocused();
@@ -182,7 +183,10 @@ test('handoff continuation, fact correction, review and benchmark controls', asy
   await page.getByRole('navigation', { name: 'Main navigation' }).getByRole('link', { name: 'Review Queue' }).click();
   await expect(page.getByText('Draft rule', { exact: true })).toBeVisible();
   await page.getByRole('button', { name: 'Inspect' }).click();
-  await expect(page.getByRole('dialog')).toBeVisible();
+  const evidence = page.getByRole('dialog', { name: 'Geniffy evidence' });
+  await expect(evidence.getByRole('heading', { name: 'Draft rule' })).toBeVisible();
+  await evidence.getByText('View Geniffy response').click();
+  await expect(evidence.locator('pre')).toContainText('"status": "draft"');
   await page.keyboard.press('Escape');
   await page.getByRole('button', { name: 'Approved and rejected findings' }).click();
   await expect(page.getByText('Accepted rule')).toBeVisible();

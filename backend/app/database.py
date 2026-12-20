@@ -2,11 +2,12 @@ import logging
 
 from alembic.config import Config
 from alembic.script import ScriptDirectory
-from sqlalchemy import create_engine, event, inspect, text
+from sqlalchemy import Table, create_engine, event, inspect, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import ArgumentError, DBAPIError, NoSuchModuleError, SQLAlchemyError
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
+from sqlalchemy.sql import Select, visitors
 
 from .config import DEMO_PROJECT_ID, DEMO_PROJECT_NAME, ROOT
 from .models import Base, Project
@@ -57,7 +58,29 @@ class DatabaseSchemaError(RuntimeError):
         self.category = category
 
 
-def log_database_failure(error, *, phase, stage):
+def record_denied_statement(context):
+    error = context.sqlalchemy_exception
+    if not isinstance(error, DBAPIError) or getattr(error.orig, "sqlstate", None) != "42501":
+        return
+    compiled = getattr(context.execution_context, "compiled", None)
+    statement = getattr(compiled, "statement", None)
+    if isinstance(statement, Select):
+        tables = {node.name for source in statement.get_final_froms() for node in visitors.iterate(source)
+                  if isinstance(node, Table) and node.name in Base.metadata.tables}
+        error.memora_select_tables = ",".join(sorted(tables))
+
+
+def denied_database_object(driver):
+    message = getattr(getattr(driver, "diag", None), "message_primary", None)
+    for table in (*Base.metadata.tables, "alembic_version"):
+        if message == f"permission denied for table {table}":
+            return f"table:{table}"
+    if message == "permission denied for schema public":
+        return "schema:public"
+    return "unknown"
+
+
+def log_database_failure(error, *, phase, stage, route=None):
     driver = error.orig if isinstance(error, DBAPIError) else None
     state = getattr(driver, "sqlstate", None)
     if not isinstance(state, str) or state not in SQLSTATE_CATEGORIES:
@@ -74,12 +97,17 @@ def log_database_failure(error, *, phase, stage):
                         category)
     elif error_type == "TimeoutError":
         category = "connection_pool_timeout"
+    context = ""
+    if phase == "request" and state == "42501":
+        tables = getattr(error, "memora_select_tables", "")
+        context = (f" route={route or 'unknown'} operation={'select' if tables else 'unknown'}"
+                   f" tables={tables or 'unknown'} denied_object={denied_database_object(driver)}")
     logger.error(
-        "event=database_failure phase=%s stage=%s category=%s exception_type=%s driver_exception_type=%s sqlstate=%s",
+        "event=database_failure phase=%s stage=%s category=%s exception_type=%s driver_exception_type=%s sqlstate=%s%s",
         phase, stage, category,
         error_type if error_type in ERROR_TYPES or error_type == "DatabaseSchemaError" else "other",
         driver_type if driver_type in ERROR_TYPES else "other" if driver is not None else "none",
-        state or "none",
+        state or "none", context,
     )
 
 
@@ -130,6 +158,7 @@ def create_database_engine(database_url):
         raise ValueError("DATABASE_URL selects a missing or unsupported database driver.") from None
     if backend == "sqlite":
         event.listen(engine, "connect", enable_sqlite_foreign_keys)
+    event.listen(engine, "handle_error", record_denied_statement)
     return engine
 
 
@@ -142,7 +171,7 @@ def initialize_database(engine, *, demo_space=None, bootstrap=True, require_revi
             with engine.connect() as connection:
                 stage = "schema_inspection"
                 tables = set(inspect(connection).get_table_names())
-                if not Base.metadata.tables.keys() <= tables:
+                if "alembic_version" not in tables and not Base.metadata.tables.keys() <= tables:
                     raise DatabaseSchemaError(
                         "schema_missing", "The MEMORA database schema must be initialized with 'alembic upgrade head' before startup.",
                     )
@@ -154,6 +183,11 @@ def initialize_database(engine, *, demo_space=None, bootstrap=True, require_revi
                         raise DatabaseSchemaError(
                             "revision_mismatch", "Apply the current MEMORA Alembic revision before starting the hosted service.",
                         )
+                stage = "schema_inspection"
+                if not Base.metadata.tables.keys() <= tables:
+                    raise DatabaseSchemaError(
+                        "schema_missing", "The MEMORA database schema must be initialized with 'alembic upgrade head' before startup.",
+                    )
         except (SQLAlchemyError, DatabaseSchemaError) as error:
             if require_revision:
                 log_database_failure(error, phase="startup", stage=stage)

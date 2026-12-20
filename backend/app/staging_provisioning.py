@@ -2,9 +2,11 @@
 from dataclasses import dataclass
 from uuid import UUID
 
-from sqlalchemy import text
+from sqlalchemy import select, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import ArgumentError
+
+from .models import ProjectCredential
 
 
 class ActivationRejected(RuntimeError):
@@ -20,6 +22,12 @@ class StagingApproval:
     host: str
     database: str
     role: str
+
+    def allows_job(self, job_id):
+        return job_id == self.job_id
+
+    def allows_project(self, _db, job, project):
+        return (job.id, project.id, project.workspace_id) == (self.job_id, self.project_id, self.workspace_id)
 
     @classmethod
     def load(cls, env, job_id, url):
@@ -58,3 +66,61 @@ class StagingApproval:
         """)).one()
         if tuple(identity) != (self.database, self.role, self.role, f"memora:staging:{self.database_id}", False, True):
             raise ActivationRejected("The connected database is not the approved staging database.")
+
+
+@dataclass(frozen=True)
+class AutomaticApproval:
+    database_id: UUID
+    host: str
+    database: str
+    role: str
+    secret_backend: str
+
+    @property
+    def reference_prefix(self):
+        return "pg-key/" if self.secret_backend == "postgres-encrypted" else "project-key/"
+
+    @classmethod
+    def load(cls, env, url):
+        try:
+            approval = cls(UUID(env["MEMORA_AUTO_DATABASE_ID"]), env["MEMORA_AUTO_DATABASE_HOST"],
+                           env["MEMORA_AUTO_DATABASE_NAME"], env["MEMORA_AUTO_DATABASE_ROLE"], env["MEMORA_SECRET_STORE"])
+            target = make_url(url)
+        except (KeyError, TypeError, ValueError, ArgumentError):
+            raise ActivationRejected("Automatic provisioning requires a complete database identity.") from None
+        if (env.get("MEMORA_AUTO_PROVISION") != "1" or approval.secret_backend not in {"vault", "postgres-encrypted"}
+                or env.get("PGSERVICE") or env.get("PGHOSTADDR")
+                or target.drivername not in {"postgres", "postgresql", "postgresql+psycopg"}
+                or not all((approval.host, approval.database, approval.role))
+                or (target.host, target.database, target.username) != (approval.host, approval.database, approval.role)
+                or any(char in approval.host for char in ",/ ")
+                or target.query.get("sslmode") != "verify-full"
+                or set(target.query) - {"sslmode", "sslrootcert", "channel_binding"}):
+            raise ActivationRejected("Automatic provisioning requires its approved TLS-verified database and a managed store.")
+        return approval
+
+    def allows_job(self, job_id):
+        return bool(job_id)
+
+    def allows_project(self, db, _job, project):
+        return db.scalar(select(ProjectCredential.id).where(
+            ProjectCredential.project_id == project.id, ProjectCredential.status == "active",
+            ~ProjectCredential.secret_ref.startswith(self.reference_prefix),
+        )) is None
+
+    def verify_database(self, engine):
+        with engine.connect() as connection:
+            self.verify_connection(connection)
+
+    def verify_connection(self, connection):
+        tls = connection.connection.driver_connection.pgconn.ssl_in_use
+        identity = connection.execute(text("""
+            SELECT current_database(), session_user, current_user,
+                   pg_catalog.shobj_description(d.oid, 'pg_database'),
+                   pg_catalog.pg_has_role(d.datdba, 'MEMBER')
+            FROM pg_catalog.pg_database AS d WHERE d.datname = current_database()
+        """)).one()
+        if tls is not True or tuple(identity) != (
+            self.database, self.role, self.role, f"memora:auto:{self.database_id}", False,
+        ):
+            raise ActivationRejected("The connected database is not approved for automatic provisioning.")
