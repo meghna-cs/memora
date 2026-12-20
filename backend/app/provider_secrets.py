@@ -1,7 +1,15 @@
+from base64 import urlsafe_b64encode
+from hashlib import sha256
+from hmac import compare_digest
+import os
+import re
 from threading import Lock
 from typing import Protocol
+from uuid import UUID
 
 from pydantic import SecretStr
+
+from .config import GENIFFY_KEY_PATTERN
 
 
 class SecretStore(Protocol):
@@ -16,6 +24,40 @@ class SecretStoreError(Exception):
     def __init__(self, *, retryable=False):
         super().__init__("The provider secret store operation failed.")
         self.retryable = retryable
+
+
+class RenderProjectSecrets:
+    """Read-only process secrets, bound to the exact credential verified by the operator."""
+
+    @staticmethod
+    def variable(identifier: UUID) -> str:
+        return f"MEMORA_PROJECT_KEY_{identifier.hex.upper()}"
+
+    @staticmethod
+    def reference(identifier: UUID, secret: SecretStr) -> str:
+        digest = sha256(secret.get_secret_value().encode()).digest()
+        return f"render-key/{identifier.hex}/{urlsafe_b64encode(digest).decode().rstrip('=')}"
+
+    def get(self, reference: str) -> SecretStr | None:
+        match = re.fullmatch(r"render-key/([0-9a-f]{32})/([A-Za-z0-9_-]{43})", reference)
+        if not match:
+            return None
+        identifier = UUID(hex=match[1])
+        value = os.environ.get(self.variable(identifier))
+        if value is None:
+            return None
+        if not re.fullmatch(GENIFFY_KEY_PATTERN, value):
+            raise SecretStoreError()
+        secret = SecretStr(value)
+        if not compare_digest(self.reference(identifier, secret), reference):
+            raise SecretStoreError()
+        return secret
+
+    def put(self, reference: str, secret: SecretStr) -> None:
+        raise SecretStoreError()
+
+    def delete(self, reference: str) -> None:
+        raise SecretStoreError()
 
 
 class LocalMemorySecretStore:

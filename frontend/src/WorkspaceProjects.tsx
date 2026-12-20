@@ -11,7 +11,7 @@ interface WorkspaceProjectInfo {
   name: string;
   repository_url: string | null;
   archived_at: string | null;
-  provider_status: 'pending_provisioning';
+  provider_status: 'pending_provisioning' | 'ready';
   memory_configured?: boolean;
 }
 
@@ -19,6 +19,13 @@ function refreshProjects(base: string, project: WorkspaceProjectInfo) {
   const detail = `${base}/${encodeURIComponent(project.id)}`;
   queries.invalidate((path) => path === base || path === detail,
     (previous, path) => path === detail ? project : previous);
+}
+
+function MemoryStatus({ project }: { project: WorkspaceProjectInfo }) {
+  return <span className={`tag${project.memory_configured ? '' : ' amber'}`}>
+    {project.provider_status === 'ready' ? 'Project memory ready'
+      : project.memory_configured ? 'Demo key configured' : 'Pending provisioning'}
+  </span>;
 }
 
 function ProjectForm({ base, project, close, saved }: {
@@ -85,8 +92,7 @@ export function WorkspaceProjects({ workspaceId, projectId, canManage }: {
             <dt>Repository</dt><dd>{project.repository_url
               ? <a className="project-repository" href={project.repository_url} target="_blank" rel="noreferrer">{project.repository_url}</a>
               : 'No repository linked'}</dd>
-            <dt>Geniffy</dt><dd><span className={`tag${project.memory_configured ? '' : ' amber'}`}>
-              {project.memory_configured ? 'Demo key configured' : 'Pending provisioning'}</span></dd>
+            <dt>Geniffy</dt><dd><MemoryStatus project={project} /></dd>
           </dl>
           {!project.memory_configured && <p className="muted">Project memory requires a dedicated Geniffy space and scoped credential.</p>}
         </>}
@@ -100,7 +106,7 @@ export function WorkspaceProjects({ workspaceId, projectId, canManage }: {
       {!!list.data?.length && <ul className="records">{list.data.map((item) => <li key={item.id}>
         <Link to={workspaceProjectPath(workspaceId, item.id)}><strong>{item.name}</strong>
           <div className="record-meta"><span className="tag">{item.archived_at ? 'Archived' : 'Active'}</span>
-            <span className="tag amber">Pending provisioning</span><ArrowUpRight size={15} aria-hidden="true" /></div>
+            <MemoryStatus project={item} /><ArrowUpRight size={15} aria-hidden="true" /></div>
         </Link>
       </li>)}</ul>}
     </Panel>}

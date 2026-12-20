@@ -1,5 +1,6 @@
 from threading import Lock
 from typing import NamedTuple
+from uuid import UUID
 
 from fastapi import HTTPException
 from sqlalchemy import select
@@ -7,7 +8,7 @@ from sqlalchemy import select
 from .geniffy import Geniffy
 from .models import Project, ProjectCredential, WorkspaceProject, as_utc, utc_now
 from .project_provisioning import PendingGeniffyProvisioner
-from .provider_secrets import SecretStore
+from .provider_secrets import SecretStore, SecretStoreError
 from .workspaces import member_workspace
 
 
@@ -44,31 +45,87 @@ class WorkspaceProviders:
         self._clients: dict[str, tuple[tuple, Geniffy]] = {}
         self._lock = Lock()
 
+    @staticmethod
+    def _active(project, credential, *, require_expiry=False):
+        now = utc_now()
+        return (credential is not None and credential.provider == "geniffy"
+                and credential.space == project.provider_space
+                and project.provider_space == PendingGeniffyProvisioner().reserve(UUID(project.id)).space
+                and (not require_expiry or credential.requested_expiry is not None or credential.confirmed_expiry is not None)
+                and all(expiry is None or as_utc(expiry) > now
+                        for expiry in (credential.requested_expiry, credential.confirmed_expiry)))
+
+    def configured_projects(self, db, projects):
+        active = {project.id: project for project in projects if project.archived_at is None}
+        if not active:
+            return set()
+        credentials = db.scalars(select(ProjectCredential).where(
+            ProjectCredential.project_id.in_(active), ProjectCredential.status == "active",
+        ))
+        configured = set()
+        for credential in credentials:
+            if self._active(active[credential.project_id], credential, require_expiry=True):
+                try:
+                    if self.secrets.get(credential.secret_ref):
+                        configured.add(credential.project_id)
+                except SecretStoreError:
+                    continue
+        return configured
+
     def for_project(self, db, user, workspace_id, project_id):
         workspace, _ = member_workspace(db, user.id, workspace_id)
+        project = db.scalar(select(WorkspaceProject).where(
+            WorkspaceProject.workspace_id == workspace.id, WorkspaceProject.id == str(project_id),
+            WorkspaceProject.archived_at.is_(None),
+        ).execution_options(populate_existing=True))
+        if project is None:
+            raise HTTPException(404, "Workspace project not found.")
+        return self._client(project, self._credential(db, project))
+
+    def _credential(self, db, project, *, require_expiry=False):
+        credential = db.scalar(select(ProjectCredential).where(
+            ProjectCredential.project_id == project.id, ProjectCredential.status == "active",
+        ).execution_options(populate_existing=True))
+        if not self._active(project, credential, require_expiry=require_expiry):
+            self.evict(project.id)
+            raise HTTPException(409, "No verified provider credential is available for this project.")
+        return credential
+
+    @staticmethod
+    def _identity(credential):
+        return credential.id, credential.space, credential.version, credential.secret_ref
+
+    def bind(self, project, authorize, sessions):
+        with sessions() as db:
+            credential = self._credential(db, project, require_expiry=True)
+        identity = self._identity(credential)
+
+        def authorize_credential():
+            bound = authorize()
+            with sessions() as db:
+                current = self._credential(db, bound, require_expiry=True)
+                if self._identity(current) != identity:
+                    raise HTTPException(409, "The project credential changed. Retry the request.")
+
+        authorize_credential()
+        client = self._client(project, credential)
+        client.verify(authorize=authorize_credential)
+        return AuthorizedMemoryClient(client, authorize_credential)
+
+    def _client(self, project, credential):
         with self._lock:
-            row = db.execute(select(WorkspaceProject, ProjectCredential).outerjoin(
-                ProjectCredential, (ProjectCredential.project_id == WorkspaceProject.id)
-                & (ProjectCredential.space == WorkspaceProject.provider_space) & (ProjectCredential.status == "active"),
-            ).where(WorkspaceProject.workspace_id == workspace.id, WorkspaceProject.id == str(project_id),
-                    WorkspaceProject.archived_at.is_(None)).execution_options(populate_existing=True)).one_or_none()
-            if row is None:
-                raise HTTPException(404, "Workspace project not found.")
-            project, credential = row
-            now = utc_now()
-            if (credential is None or credential.provider != "geniffy"
-                    or credential.confirmed_expiry and as_utc(credential.confirmed_expiry) <= now
-                    or credential.requested_expiry and as_utc(credential.requested_expiry) <= now):
+            try:
+                secret = self.secrets.get(credential.secret_ref)
+            except SecretStoreError:
+                secret = None
+            if secret is None or not secret.get_secret_value():
                 self._evict(project.id)
-                raise HTTPException(409, "No verified provider credential is available for this project.")
-            identity = (workspace.id, project.provider_space, credential.version, credential.secret_ref)
+                raise HTTPException(503, "The project credential is unavailable.")
+            identity = self._identity(credential)
             existing = self._clients.get(project.id)
             if existing is not None and existing[0] == identity:
                 return existing[1]
             self._evict(project.id)
-            secret = self.secrets.get(credential.secret_ref)
-            if secret is None or not secret.get_secret_value():
-                raise HTTPException(503, "The project credential is unavailable.")
             adapter = Geniffy(secret.get_secret_value(), project.provider_space, self.transport, strict_space=True,
                               on_auth_failure=lambda client: self.evict(project.id, expected=client))
             self._clients[project.id] = (identity, adapter)
@@ -100,10 +157,14 @@ class AuthorizedMemoryClient:
         self.invalidate_memory = client.invalidate_memory
 
     def read(self, path, *, params=None, ttl=15):
-        return self._client.read(path, params=params, ttl=ttl, authorize=self._authorize)
+        value = self._client.read(path, params=params, ttl=ttl, authorize=self._authorize)
+        self._authorize()
+        return value
 
     def request(self, method, path, *, params=None, body=None):
-        return self._client.request(method, path, params=params, body=body, authorize=self._authorize)
+        value = self._client.request(method, path, params=params, body=body, authorize=self._authorize)
+        self._authorize()
+        return value
 
 
 class HackathonProviders:
@@ -120,7 +181,10 @@ class HackathonProviders:
     def configured_for(self, project_id):
         return str(project_id) in self._clients
 
-    def for_project(self, project, authorize):
+    def configured_projects(self, _db, projects):
+        return {project.id for project in projects if project.archived_at is None and self.configured_for(project.id)}
+
+    def bind(self, project, authorize, _sessions):
         client = self._clients.get(project.id)
         if client is None:
             raise HTTPException(409, "Project memory needs a restricted Geniffy credential.")

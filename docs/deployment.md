@@ -81,8 +81,39 @@ The smoke test runs `alembic upgrade head` only against its disposable database,
 
 Run `.\scripts\smoke-hosted-docker.ps1 -RenderProbe` to test Render's internal HTTP layout on port 10000. This mode uses the cached image's Docker command, mounts the current backend source read-only, retains verified PostgreSQL TLS and tests both an accepted and rejected probe Host.
 
-## Deferred provisioning and credential storage
+## Hosted workspace memory
 
-The launch requires no Vault instance and no live Geniffy calls. Keep the standalone provisioning worker stopped. The existing Vault implementation and the job, recovery, and rotation interfaces remain available for future work.
+The manual pilot uses Render's private service environment and a one-shot registration command on the operator's workstation. Deploy it on the existing web service. Leave the AWS/Vault worker stopped. The runtime consumes project-restricted keys only. No migration is required when the database is already at `0007_revocation_checkpoint`. [Render private environment variables](https://render.com/docs/configure-environment-variables)
 
-The standalone worker now supports **AWS Secrets Manager with KMS encryption** as a Vault-free option. It stores one immutable secret per credential attempt and keeps the opaque reference in PostgreSQL. The web service needs no secret-store settings. Before a separate staging activation, provision the staging KMS key, configure and verify the isolated workload role, and inject the account-wide Geniffy key through the worker host's private secret configuration. Keep the worker stopped for the hosted pilot. [AWS configuration and IAM policy](provider-provisioning.md#aws-secrets-manager)
+### Provider prerequisite for `team_nova`
+
+Keep the existing shared `team_nova` memory out of workspace projects. Every project reserves `memora-wp-<project UUID hex>`. Geniffy documents that a Team key reaches its Team memory and that a whole-account key can issue keys limited to a named app space. The documentation does not establish that a Team key can create independently scoped app spaces beneath that Team. Test that capability with the Team operator for an approved synthetic pilot, or obtain confirmation from Geniffy. Require the two project spaces and independent restricted credentials before enabling this with a Team account. If the Team cannot issue those credentials, use a dedicated Geniffy Personal app account with an approved operator. Do not substitute the Team key or share the existing Team space across workspace projects. [Geniffy Teams](https://docs.geniffy.com/teams) · [Geniffy keys and spaces](https://docs.geniffy.com/keys-and-spaces)
+
+### Register an approved project
+
+1. In MEMORA, record the target workspace and project UUIDs from the project route. Derive the reserved space from the project UUID. If using a verified account-wide operator credential, materialize only that exact space with a benign first write (`POST /v1/memories`, with `X-Geniffy-Space` and `external_id=memora-bootstrap-<canonical project UUID>`). Then issue a **limited** key in that exact space on its Geniffy dashboard page, if available, or through `POST /v1/keys` in the approved operator workflow. A Team key's ability to issue a restricted project key must be established first. Keep the operator key out of Render. Record the provider key ID, exact space, and confirmed UTC expiry from the issuance receipt. Save the one-time restricted value in a private credential manager. If issuance is uncertain, reconcile the exact attempt in provider key metadata before retrying. [Geniffy key issuance](https://docs.geniffy.com/api/keys)
+2. Choose a fresh credential UUID in an operator PowerShell 7 terminal. The derived name is safe to print. Add it as a private environment variable on the **MEMORA web service only**. Paste the restricted key into the value field. Use **Save only** if preparing settings ahead of the deployment. Set `MEMORA_WORKSPACE_MEMORY_STORE=render-env`. Existing hosted settings remain `MEMORA_PROFILE=service`, `MEMORA_LOAD_DOTENV=0`, `FRONTEND_ORIGIN` set to the app's HTTPS origin, and `DATABASE_URL` with `sslmode=verify-full`. Keep the existing container CA configuration. Leave the hackathon settings unset.
+
+   ```powershell
+   $credentialId = [guid]::NewGuid()
+   'MEMORA_PROJECT_KEY_' + $credentialId.ToString('N').ToUpperInvariant()
+   ```
+
+3. From the repo root on the workstation, with `backend/requirements-postgres.txt` installed, run the following. Use a direct TLS-verified connection and an authorized database operator login that can write `project_credential` and update `provisioning_job`. The web-service role still needs only `SELECT` on `project_credential`. The command prompts privately for the URL and restricted key. Supply the same restricted value placed in Render. The cutoff must fall within the next 30 days and be no later than the confirmed provider expiry. Use an ISO 8601 UTC timestamp such as `YYYY-MM-DDTHH:MM:SSZ`.
+
+   ```powershell
+   .\.venv\Scripts\python.exe -B -m backend.register_project_memory --activate `
+       --database-host '<direct Neon hostname>' --database-name '<production database name>' `
+       --workspace '<workspace UUID>' --project '<project UUID>' --credential-id $credentialId `
+       --key-id '<Geniffy key ID>' --expires-at '<effective UTC cutoff>'
+   ```
+
+   The command verifies the exact active project binding, `limited: true`, and a scoped source read before committing an active credential. It records a secret reference containing an ID and a credential digest, plus operator-supplied metadata. Geniffy expiry is enforced by the provider. MEMORA additionally enforces the supplied cutoff and does not label it as independently provider-confirmed. A mismatched Render value fails closed. The tool completes a pristine queued job and leaves interrupted or worker-managed provisioning to its existing recovery flow. A repeat of the same committed registration with identical inputs is safe.
+
+4. Deploy the reviewed revision with the saved settings. Verify `/api/health` and `/api/ready`. Sign in as a member and open the project. Expect **Project memory ready** and the memory panel. Save and search for a unique synthetic note. Verify it is absent from a second independently configured project, and verify a separate nonmember account receives `404` for the original project. A project with no verified key remains **Pending provisioning**.
+
+### Rotate or roll back
+
+For rotation, add a **new** Render secret name and deploy it alongside the old one before registering the replacement. Registration switches the active reference atomically and leaves the old credential marked `retiring` in PostgreSQL. Confirm the replacement works, revoke the exact old key in Geniffy, then remove its Render variable. The manual command does not claim provider revocation. To disable access across the service, unset `MEMORA_WORKSPACE_MEMORY_STORE` and redeploy. To disable just one project, revoke its key, remove its Render variable, and redeploy. Keep the database rows and provider memories intact.
+
+The existing worker, Vault and AWS adapters remain available for separately authorized staging. Its activation gate stays staging-only. Render Free web services do not support shell access or one-off jobs, so run the manual registration locally. [Render Free limits](https://render.com/docs/free) · [Staging worker infrastructure](provider-provisioning.md)

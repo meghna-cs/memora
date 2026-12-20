@@ -17,16 +17,17 @@ class MemoryPage(Input):
     category: Category | None = None
 
 
-def workspace_memory_router(sessions, current_user, providers):
+def workspace_memory_router(sessions, current_user, providers, *, loopback_only):
     router = APIRouter(prefix="/api/workspaces/{workspace_id}/projects/{project_id}", tags=["workspace memory"])
 
     def project_scope(workspace_id: UUID, project_id: UUID, request: Request):
-        try:
-            local = ip_address(request.client.host).is_loopback if request.client else False
-        except ValueError:
-            local = False
-        if not local:
-            raise HTTPException(404, "Project memory not found.")
+        if loopback_only:
+            try:
+                local = ip_address(request.client.host).is_loopback if request.client else False
+            except ValueError:
+                local = False
+            if not local:
+                raise HTTPException(404, "Project memory not found.")
         workspace, project = str(workspace_id), str(project_id)
         expected_space = PendingGeniffyProvisioner().reserve(project_id).space
 
@@ -54,7 +55,7 @@ def workspace_memory_router(sessions, current_user, providers):
     @router.get("/memories")
     def records(page: MemoryPage = Query(), scope=Depends(project_scope)):
         project, authorize = scope
-        client = providers.for_project(project, authorize)
+        client = providers.bind(project, authorize, sessions)
         result = memory.list_records(client, project, summary=True, kind=page.category,
                                      cursor=page.cursor, limit=page.limit)
         authorize()
@@ -64,7 +65,7 @@ def workspace_memory_router(sessions, current_user, providers):
     def save(data: MemoryInput, response: Response, scope=Depends(project_scope)):
         reject_sensitive(data.model_dump())
         project, authorize = scope
-        client = providers.for_project(project, authorize)
+        client = providers.bind(project, authorize, sessions)
         result = memory.submit(client, project, data)
         authorize()
         if result.get("duplicate"):
@@ -75,7 +76,7 @@ def workspace_memory_router(sessions, current_user, providers):
     def search(data: Cue, scope=Depends(project_scope)):
         reject_sensitive(data.cue)
         project, authorize = scope
-        client = providers.for_project(project, authorize)
+        client = providers.bind(project, authorize, sessions)
         result = client.request("POST", "/v1/search", body={"q": data.cue, "limit": 20})
         authorize()
         if not isinstance(result.get("memories"), list) or not all(isinstance(hit, dict) for hit in result["memories"]):

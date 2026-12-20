@@ -17,6 +17,13 @@ SENSITIVE = re.compile(
     r"\b(?:ghp_|github_pat_|sk-(?:proj-)?|AKIA)[A-Za-z0-9_-]{12,}",
     re.IGNORECASE,
 )
+VERIFICATION_ERROR_CODES = frozenset({
+    "allowance_used", "bad_key", "bad_space", "invalid_request", "no_such_route", "not_found",
+    "out_of_scope", "rate_limited", "wrong_key", "wrong_method",
+})
+VERIFICATION_REQUEST_ID = re.compile(
+    r"[0-9a-fA-F]{12}|[0-9a-fA-F]{32}|[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}"
+)
 
 
 def reject_sensitive(value):
@@ -38,6 +45,33 @@ def redact(data):
     if isinstance(data, list):
         return [redact(item) for item in data]
     return data
+
+
+class GeniffyVerificationError(HTTPException):
+    def __init__(self, status_code, detail, endpoint, reason):
+        super().__init__(status_code, detail)
+        self.diagnostic = f"Geniffy verification {endpoint}: {reason}."
+
+    @classmethod
+    def provider_rejected(cls, status_code, detail, endpoint, response):
+        try:
+            payload = response.json()
+        except ValueError:
+            payload = None
+        error = payload.get("error") if isinstance(payload, dict) else None
+        error = error if isinstance(error, dict) else {}
+        code = error.get("code")
+        reason = f"provider HTTP rejection ({response.status_code})"
+        if isinstance(code, str) and code in VERIFICATION_ERROR_CODES:
+            reason += f", code={code}"
+        for candidate in (response.headers.get("X-Request-ID"), error.get("request_id")):
+            trace = safe_request_id(candidate)
+            # Restrict CLI output to recognizable trace ID formats, even if the provider
+            # puts arbitrary data in a request_id field.
+            if trace and VERIFICATION_REQUEST_ID.fullmatch(trace):
+                reason += f", request_id={trace}"
+                break
+        return cls(status_code, detail, endpoint, reason)
 
 
 class Geniffy:
@@ -83,19 +117,27 @@ class Geniffy:
         with self.scope_lock:
             if monotonic() < self.scope_until and not refresh:
                 return
-            identity = self.request("GET", "/v1/me", authorize=authorize)
+            identity = self.request("GET", "/v1/me", authorize=authorize, _verification=True)
             if (identity.get("limited") is not True
                     or self.strict_space and identity.get("space", self.space) != self.space):
                 self._clear_authorization()
-                raise HTTPException(403, "MEMORA requires a key limited to its project space.")
+                if "limited" not in identity:
+                    reason = "limited missing"
+                elif identity["limited"] is not True:
+                    reason = "limited is not true"
+                else:
+                    reason = "returned space mismatched"
+                raise GeniffyVerificationError(403, "MEMORA requires a key limited to its project space.",
+                                               "/v1/me", f"local scope rejection ({reason})")
             if self.strict_space:
-                sources = self.request("GET", "/v1/sources", params={"limit": 1}, authorize=authorize)
+                sources = self.request("GET", "/v1/sources", params={"limit": 1}, authorize=authorize, _verification=True)
                 if not isinstance(sources.get("sources"), list):
-                    raise HTTPException(502, "Geniffy did not confirm scoped source access.")
+                    raise GeniffyVerificationError(502, "Geniffy did not confirm scoped source access.",
+                                                   "/v1/sources", "provider response did not contain a sources list")
             self.scope_until = monotonic() + 60
             return identity
 
-    def request(self, method, path, *, params=None, body=None, authorize=None):
+    def request(self, method, path, *, params=None, body=None, authorize=None, _verification=False):
         if self.strict_space:
             url = urlsplit(path)
             if (not re.fullmatch(r"/v1/[A-Za-z0-9_/-]+", path) or "//" in path or url.query
@@ -110,6 +152,8 @@ class Geniffy:
         try:
             response = self.client.request(method, path, params=params, json=body)
         except httpx.RequestError:
+            if _verification:
+                raise GeniffyVerificationError(503, "Geniffy could not be reached.", path, "provider request failed") from None
             raise HTTPException(503, "Geniffy could not be reached.") from None
         if not response.is_success:
             messages = {
@@ -123,16 +167,25 @@ class Geniffy:
             if status in {401, 403}:
                 self._clear_authorization()
             code = status if status in messages else 502
+            detail = messages.get(status, "Geniffy rejected the request.")
+            if _verification:
+                raise GeniffyVerificationError.provider_rejected(code, detail, path, response)
             trace = response.headers.get("X-Request-ID", "")
             suffix = f" Request ID {trace}." if re.fullmatch(r"[a-zA-Z0-9_-]{1,100}", trace) and not SECRET.search(trace) else ""
-            raise HTTPException(code, messages.get(status, "Geniffy rejected the request.") + suffix)
+            raise HTTPException(code, detail + suffix)
         if not response.content:
             return {}
         try:
             payload = response.json()
         except ValueError:
+            if _verification:
+                raise GeniffyVerificationError(502, "Geniffy returned an unreadable response.",
+                                               path, "provider response was unreadable") from None
             raise HTTPException(502, "Geniffy returned an unreadable response.") from None
         if not isinstance(payload, dict):
+            if _verification:
+                raise GeniffyVerificationError(502, "Geniffy returned an unexpected response.",
+                                               path, "provider response was not an object")
             raise HTTPException(502, "Geniffy returned an unexpected response.")
         return redact(payload)
 

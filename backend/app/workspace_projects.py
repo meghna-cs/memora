@@ -51,7 +51,7 @@ class WorkspaceProjectView(BaseModel):
     created_at: datetime
     updated_at: datetime
     archived_at: datetime | None
-    provider_status: Literal["pending_provisioning"]
+    provider_status: Literal["pending_provisioning", "ready"]
     memory_configured: bool = False
 
     @field_validator("created_at", "updated_at", "archived_at")
@@ -73,14 +73,21 @@ def require_project_manager(access: WorkspaceAccess):
         raise HTTPException(403, "Only workspace owners and admins can manage projects.")
 
 
-def workspace_project_router(session, current_user, provisioner: ProjectProvisioner, *, memory_configured=None):
+def workspace_project_router(session, current_user, provisioner: ProjectProvisioner, *,
+                             configured_projects=None, hosted_memory=False):
     router = APIRouter(prefix="/api/workspaces/{workspace_id}/projects", tags=["workspace projects"])
 
-    def view(project):
+    def view(project, configured):
         result = WorkspaceProjectView.model_validate(project)
-        if memory_configured is not None:
-            result.memory_configured = project.archived_at is None and memory_configured(project.id)
+        if project.id in configured:
+            result.memory_configured = True
+            if hosted_memory:
+                result.provider_status = "ready"
         return result
+
+    def views(db, projects):
+        configured = configured_projects(db, projects) if configured_projects else set()
+        return [view(project, configured) for project in projects]
 
     def workspace_access(workspace_id: UUID, request: Request, user: User = Depends(current_user),
                          db: Session = Depends(session)):
@@ -117,16 +124,17 @@ def workspace_project_router(session, current_user, provisioner: ProjectProvisio
         db.add(project)
         enqueue_provisioning(db, project.id)
         db.commit()
-        return view(project)
+        return views(db, [project])[0]
 
     @router.get("", response_model=list[WorkspaceProjectView], response_model_exclude_defaults=True)
     def list_projects(access: WorkspaceAccess = Depends(workspace_access), db: Session = Depends(session)):
-        return db.scalars(select(WorkspaceProject).where(WorkspaceProject.workspace_id == access.workspace_id)
-                          .order_by(WorkspaceProject.archived_at.is_not(None), WorkspaceProject.name, WorkspaceProject.id)).all()
+        projects = db.scalars(select(WorkspaceProject).where(WorkspaceProject.workspace_id == access.workspace_id)
+                              .order_by(WorkspaceProject.archived_at.is_not(None), WorkspaceProject.name, WorkspaceProject.id)).all()
+        return views(db, projects)
 
     @router.get("/{project_id}", response_model=WorkspaceProjectView, response_model_exclude_defaults=True)
-    def get_project(project: WorkspaceProject = Depends(project_access)):
-        return view(project)
+    def get_project(project: WorkspaceProject = Depends(project_access), db: Session = Depends(session)):
+        return views(db, [project])[0]
 
     @router.patch("/{project_id}", response_model=WorkspaceProjectView, response_model_exclude_defaults=True)
     def edit_project(data: EditWorkspaceProject, project: WorkspaceProject = Depends(managed_project),
@@ -138,20 +146,20 @@ def workspace_project_router(session, current_user, provisioner: ProjectProvisio
         if "repository_url" in changes:
             project.repository_url = changes["repository_url"]
         db.commit()
-        return view(project)
+        return views(db, [project])[0]
 
     @router.post("/{project_id}/archive", response_model=WorkspaceProjectView, response_model_exclude_defaults=True)
     def archive_project(project: WorkspaceProject = Depends(managed_project), db: Session = Depends(session)):
         if project.archived_at is None:
             project.archived_at = utc_now()
             db.commit()
-        return view(project)
+        return views(db, [project])[0]
 
     @router.post("/{project_id}/restore", response_model=WorkspaceProjectView, response_model_exclude_defaults=True)
     def restore_project(project: WorkspaceProject = Depends(managed_project), db: Session = Depends(session)):
         if project.archived_at is not None:
             project.archived_at = None
             db.commit()
-        return view(project)
+        return views(db, [project])[0]
 
     return router

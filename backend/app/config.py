@@ -83,6 +83,7 @@ class Settings(BaseModel):
     resend_api_key: SecretStr = SecretStr("")
     hackathon_demo: bool = False
     hackathon_project_keys: dict[UUID, SecretStr] = Field(default_factory=dict, repr=False, exclude=True)
+    workspace_memory_store: Literal["", "render-env"] = ""
 
     @model_validator(mode="after")
     def validate_hackathon_demo(self):
@@ -119,6 +120,8 @@ class Settings(BaseModel):
 
     @model_validator(mode="after")
     def validate_hosted_service(self):
+        if self.workspace_memory_store and (self.web_dist is None or self.hackathon_demo):
+            raise ValueError("Render workspace memory requires the hosted service configuration.")
         if self.web_dist is None:
             return self
         try:
@@ -156,9 +159,10 @@ class Settings(BaseModel):
     @classmethod
     def load(cls):
         hackathon = os.environ.get("MEMORA_HACKATHON_DEMO") == "1"
+        memory_store = os.environ.get("MEMORA_WORKSPACE_MEMORY_STORE", "")
         raw_keys = os.environ.get("MEMORA_HACKATHON_PROJECT_KEYS_JSON")
-        if hackathon and os.environ.get("MEMORA_LOAD_DOTENV") != "0":
-            raise ValueError("Set MEMORA_LOAD_DOTENV=0 before starting hackathon mode.")
+        if (hackathon or memory_store) and os.environ.get("MEMORA_LOAD_DOTENV") != "0":
+            raise ValueError("Set MEMORA_LOAD_DOTENV=0 before enabling workspace memory.")
         if raw_keys is not None and not hackathon:
             raise ValueError("Hackathon keys require the isolated hackathon mode.")
         file_values = {} if os.environ.get("MEMORA_LOAD_DOTENV") == "0" else dotenv_values(ROOT / ".env")
@@ -178,4 +182,5 @@ class Settings(BaseModel):
             resend_api_key=env.get("MEMORA_RESEND_API_KEY") or "",
             hackathon_demo=hackathon,
             hackathon_project_keys=load_hackathon_keys(raw_keys) if raw_keys is not None else {},
+            workspace_memory_store=memory_store,
         )
