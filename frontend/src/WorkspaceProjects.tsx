@@ -4,6 +4,7 @@ import { Link } from 'react-router-dom';
 import { api, date, queries, useApi } from './api';
 import { ActionResult, Dialog, Feedback, Panel, useAction, values } from './components';
 import { workspacePath, workspaceProjectPath } from './routes';
+import { WorkspaceMemory } from './WorkspaceMemory';
 
 interface WorkspaceProjectInfo {
   id: string;
@@ -11,6 +12,7 @@ interface WorkspaceProjectInfo {
   repository_url: string | null;
   archived_at: string | null;
   provider_status: 'pending_provisioning';
+  memory_configured?: boolean;
 }
 
 function refreshProjects(base: string, project: WorkspaceProjectInfo) {
@@ -83,11 +85,13 @@ export function WorkspaceProjects({ workspaceId, projectId, canManage }: {
             <dt>Repository</dt><dd>{project.repository_url
               ? <a className="project-repository" href={project.repository_url} target="_blank" rel="noreferrer">{project.repository_url}</a>
               : 'No repository linked'}</dd>
-            <dt>Geniffy</dt><dd><span className="tag amber">Pending provisioning</span></dd>
+            <dt>Geniffy</dt><dd><span className={`tag${project.memory_configured ? '' : ' amber'}`}>
+              {project.memory_configured ? 'Demo key configured' : 'Pending provisioning'}</span></dd>
           </dl>
-          <p className="muted">Project memory requires a dedicated Geniffy space and scoped credential.</p>
+          {!project.memory_configured && <p className="muted">Project memory requires a dedicated Geniffy space and scoped credential.</p>}
         </>}
       </Panel>
+      {endpoint && project?.memory_configured && !detail.error && <WorkspaceMemory key={endpoint} endpoint={endpoint} />}
     </> : <Panel title="Projects" action={canManage && <button className="button primary" onClick={() => {
       setNotice(''); setEditing(true);
     }}><Plus size={16} /> Create project</button>}>

@@ -26,6 +26,53 @@ async function createWorkspace(page: Page, name: string) {
   await expect(page.getByRole('heading', { name, exact: true })).toBeVisible();
 }
 
+test('project memory panel renders workspace save and recall responses', async ({ page }) => {
+  test.skip(!process.env.MEMORA_TEST_LOCAL_BACKEND, 'Enable the isolated local FastAPI server for this check.');
+  await signUpAndLogin(page, 'memory-owner');
+  await createWorkspace(page, 'Pilot workspace');
+  await page.getByRole('button', { name: 'Create project' }).click();
+  const dialog = page.getByRole('dialog', { name: 'Create project' });
+  await dialog.getByLabel('Project name').fill('Release pilot');
+  await dialog.getByRole('button', { name: 'Create project' }).click();
+  const link = page.getByRole('link', { name: /Release pilot/ });
+  const href = await link.getAttribute('href');
+  if (!href) throw new Error('Missing workspace project link');
+  const endpoint = href.replace(/^\/app/, '/api');
+  const record = { id: 'offline-source', title: 'Artifact manifest', learning_status: 'reading' };
+  const items: typeof record[] = [];
+
+  await page.route(`**${endpoint}`, async (route) => {
+    const response = await route.fetch();
+    await route.fulfill({ response, json: { ...(await response.json()), memory_configured: true } });
+  });
+  await page.route(`**${endpoint}/memories`, async (route) => {
+    if (route.request().method() === 'POST') {
+      expect(route.request().postDataJSON()).toEqual({
+        title: record.title, summary: 'Keep the violet manifest.', type: 'PROJECT_CONTEXT', source_agent: 'MEMORA',
+      });
+      items.push(record);
+      await route.fulfill({ status: 201, json: record });
+    } else {
+      await route.fulfill({ json: { items } });
+    }
+  });
+  await page.route(`**${endpoint}/search`, async (route) => {
+    expect(route.request().postDataJSON()).toEqual({ cue: 'violet manifest' });
+    await route.fulfill({ json: { memories: [{ id: 'offline-fact', text: 'Keep the violet manifest.' }] } });
+  });
+
+  await link.click();
+  await expect(page.getByText('No project records have been saved from MEMORA.')).toBeVisible();
+  await page.getByLabel('Memory title').fill(record.title);
+  await page.getByLabel('What should the project remember?').fill('Keep the violet manifest.');
+  await page.getByRole('button', { name: 'Save memory' }).click();
+  await expect(page.getByText('Saved in Geniffy: Artifact manifest')).toBeVisible();
+  await expect(page.getByRole('list', { name: 'Saved project records' })).toContainText(record.title);
+  await page.getByLabel('Search project memory').fill('violet manifest');
+  await page.getByRole('button', { name: 'Search memory' }).click();
+  await expect(page.getByText('Keep the violet manifest.', { exact: true })).toBeVisible();
+});
+
 test('workspace creation, selection, rename and membership isolation in the authenticated app', async ({ page }) => {
   test.skip(!process.env.MEMORA_TEST_LOCAL_BACKEND, 'Enable the isolated local FastAPI server for this check.');
   await signUpAndLogin(page, 'workspace-owner');

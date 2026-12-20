@@ -1,4 +1,7 @@
+import json
 import os
+import re
+import stat
 from datetime import date
 from pathlib import Path
 from typing import Literal
@@ -17,6 +20,51 @@ PROJECT_PATTERN = r"^[a-z0-9][a-z0-9-]{0,47}$"
 DEMO_SPACE = "team_nova"
 DEMO_PROJECT_ID = "memora"
 DEMO_PROJECT_NAME = "MEMORA"
+GENIFFY_KEY_PATTERN = r"gnf_live_[A-Za-z0-9_-]{1,240}"
+HACKATHON_ROOT = "MEMORA-hackathon-mvp"
+HACKATHON_DATABASE = "workspace.sqlite3"
+
+
+def hackathon_database_path() -> Path:
+    local = os.environ.get("LOCALAPPDATA")
+    if not local or not Path(local).is_absolute():
+        raise ValueError("Set LOCALAPPDATA for the isolated hackathon database.")
+    root = Path(local).resolve() / HACKATHON_ROOT
+    database = root / HACKATHON_DATABASE
+    for path in (root, database, *(root / (HACKATHON_DATABASE + suffix) for suffix in ("-wal", "-shm", "-journal"))):
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            continue
+        if (path.is_symlink() or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                or path == root and not stat.S_ISDIR(info.st_mode)
+                or path != root and (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1)):
+            raise ValueError("Hackathon database paths must be regular, unlinked local paths.")
+    return database
+
+
+def load_hackathon_keys(raw: str) -> dict[UUID, SecretStr]:
+    def unique(pairs):
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError
+        return result
+
+    try:
+        values = json.loads(raw, object_pairs_hook=unique)
+        if not isinstance(values, dict) or len(values) not in {0, 2}:
+            raise ValueError
+        result = {}
+        for project, key in values.items():
+            identifier = UUID(project)
+            if str(identifier) != project or not isinstance(key, str) or not re.fullmatch(GENIFFY_KEY_PATTERN, key):
+                raise ValueError
+            result[identifier] = SecretStr(key)
+        if len(set(values.values())) != len(values):
+            raise ValueError
+        return result
+    except (ValueError, TypeError):
+        raise ValueError("Configure two distinct Geniffy keys keyed by canonical project UUIDs.") from None
 
 
 class Settings(BaseModel):
@@ -33,6 +81,32 @@ class Settings(BaseModel):
     web_dist: Path | None = None
     invitation_from: EmailStr | None = None
     resend_api_key: SecretStr = SecretStr("")
+    hackathon_demo: bool = False
+    hackathon_project_keys: dict[UUID, SecretStr] = Field(default_factory=dict, repr=False, exclude=True)
+
+    @model_validator(mode="after")
+    def validate_hackathon_demo(self):
+        if not self.hackathon_demo:
+            if self.hackathon_project_keys:
+                raise ValueError("Hackathon keys require the isolated hackathon mode.")
+            return self
+        if (self.profile != "service" or self.web_dist is not None or self.key.get_secret_value()
+                or self.demo_owner_id is not None or self.invitation_from is not None
+                or urlsplit(self.frontend_origin).hostname not in {"localhost", "127.0.0.1", "::1"}):
+            raise ValueError("Hackathon mode requires a local service without legacy demo or email credentials.")
+        try:
+            url = make_url(self.database_url)
+            expected = hackathon_database_path()
+        except (ArgumentError, OSError, ValueError):
+            raise ValueError("Set DATABASE_URL to the dedicated hackathon SQLite file.") from None
+        if (url.drivername != "sqlite" or url.host is not None or url.query or not url.database
+                or Path(url.database) != expected):
+            raise ValueError("Set DATABASE_URL to the dedicated hackathon SQLite file.")
+        keys = [key.get_secret_value() for key in self.hackathon_project_keys.values()]
+        if (len(keys) not in {0, 2} or len(set(keys)) != len(keys)
+                or any(not re.fullmatch(GENIFFY_KEY_PATTERN, key) for key in keys)):
+            raise ValueError("Hackathon mode requires two distinct restricted keys when enabling project memory.")
+        return self
 
     @model_validator(mode="after")
     def validate_invitation_sender(self):
@@ -81,6 +155,12 @@ class Settings(BaseModel):
 
     @classmethod
     def load(cls):
+        hackathon = os.environ.get("MEMORA_HACKATHON_DEMO") == "1"
+        raw_keys = os.environ.get("MEMORA_HACKATHON_PROJECT_KEYS_JSON")
+        if hackathon and os.environ.get("MEMORA_LOAD_DOTENV") != "0":
+            raise ValueError("Set MEMORA_LOAD_DOTENV=0 before starting hackathon mode.")
+        if raw_keys is not None and not hackathon:
+            raise ValueError("Hackathon keys require the isolated hackathon mode.")
         file_values = {} if os.environ.get("MEMORA_LOAD_DOTENV") == "0" else dotenv_values(ROOT / ".env")
         env = {**file_values, **os.environ}
         defaults = cls()
@@ -96,4 +176,6 @@ class Settings(BaseModel):
             web_dist=env.get("MEMORA_WEB_DIST") or None,
             invitation_from=env.get("MEMORA_INVITATION_FROM") or None,
             resend_api_key=env.get("MEMORA_RESEND_API_KEY") or "",
+            hackathon_demo=hackathon,
+            hackathon_project_keys=load_hackathon_keys(raw_keys) if raw_keys is not None else {},
         )

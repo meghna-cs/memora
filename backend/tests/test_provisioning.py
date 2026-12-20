@@ -119,15 +119,15 @@ def test_worker_concurrency_and_lease_fences_late_issuer(setup, provision):
         assert release.wait(timeout=10)
 
     provider.issue_hook = pause_response
-    assert worker.run_once()
+    assert worker.run_once(job_id=job_for(engine, project).id)
     other = ProvisioningWorker(engine, provider, store, clock=lambda: now[0])
     with ThreadPoolExecutor(max_workers=2) as executor:
-        running = executor.submit(worker.run_once)
+        running = executor.submit(worker.run_once, job_id=job_for(engine, project).id)
         try:
             assert entered.wait(timeout=5)
-            assert executor.submit(other.run_once).result(timeout=5) is False
+            assert executor.submit(other.run_once, job_id=job_for(engine, project).id).result(timeout=5) is False
             now[0] += timedelta(seconds=31)
-            assert executor.submit(other.run_once).result(timeout=5) is True
+            assert executor.submit(other.run_once, job_id=job_for(engine, project).id).result(timeout=5) is True
             assert len(provider.issued) == len(provider.revoked) == 1
         finally:
             release.set()
@@ -140,14 +140,14 @@ def test_worker_concurrency_and_lease_fences_late_issuer(setup, provision):
 def test_lost_response_restart_reconciles_exact_attempt(setup, provision, matches):
     _, engine, *_, project = setup
     worker, provider, store, now = provision
-    assert worker.run_once()  # Materialization precedes issuance.
+    assert worker.run_once(job_id=job_for(engine, project).id)  # Materialization precedes issuance.
 
     def crash():
         raise WorkerStopped()
 
     provider.issue_hook = crash
     with pytest.raises(WorkerStopped):
-        worker.run_once()
+        worker.run_once(job_id=job_for(engine, project).id)
     pending = job_for(engine, project)
     key = provider.issued[0]
     assert pending.phase == "reconcile" and pending.attempt_id in key.name
@@ -156,9 +156,9 @@ def test_lost_response_restart_reconciles_exact_attempt(setup, provision, matche
                      KeyMetadata(51, "team_nova", key.name)]
     provider.keys.extend(KeyMetadata(key.id + i, key.space, key.name) for i in range(matches))
     restart = ProvisioningWorker(engine, provider, store, clock=lambda: now[0])
-    assert not restart.run_once()
+    assert not restart.run_once(job_id=job_for(engine, project).id)
     now[0] += timedelta(seconds=31)
-    assert restart.run_once()
+    assert restart.run_once(job_id=job_for(engine, project).id)
     assert len(provider.issued) == 1
     assert len(provider.writes) == 1
     resolved = job_for(engine, project)
@@ -167,12 +167,12 @@ def test_lost_response_restart_reconciles_exact_attempt(setup, provision, matche
         assert resolved.status == "retryable_failure"
         provider.issue_hook = None
         now[0] += timedelta(seconds=5)
-        assert restart.run_once() and restart.run_once()
+        assert restart.run_once(job_id=job_for(engine, project).id) and restart.run_once(job_id=job_for(engine, project).id)
         assert job_for(engine, project).status == "ready"
         assert provider.issued[-1].name != key.name
     else:
         assert resolved.status == "operator_review" and provider.revoked == []
-        assert not restart.run_once()
+        assert not restart.run_once(job_id=job_for(engine, project).id)
         with Session(engine) as db:
             assert enqueue_provisioning(db, project).id == pending.id
 
@@ -181,13 +181,13 @@ def test_worker_retry_and_permanent_failure(setup, provision):
     _, engine, *_, project = setup
     worker, provider, _, now = provision
     provider.materialize_error = ProviderFailure(retryable=True, request_id="req-retry")
-    assert worker.run_once()
+    assert worker.run_once(job_id=job_for(engine, project).id)
     job = job_for(engine, project)
     assert job.status == "retryable_failure" and job.provider_request_id == "req-retry"
-    assert not worker.run_once()
+    assert not worker.run_once(job_id=job_for(engine, project).id)
     now[0] += timedelta(seconds=10)
     provider.materialize_error = ProviderFailure(request_id="req-denied")
-    assert worker.run_once()
+    assert worker.run_once(job_id=job_for(engine, project).id)
     job = job_for(engine, project)
     assert job.status == "permanently_failed" and job.completed_at is not None
     assert provider.issued == [] and provider.writes[0] == provider.writes[1]
@@ -201,9 +201,9 @@ def test_untrusted_exception_and_one_time_secret_are_not_persisted(setup, provis
     def fail():
         raise RuntimeError(secret)
 
-    assert worker.run_once()
+    assert worker.run_once(job_id=job_for(engine, project).id)
     provider.issue_hook = fail
-    assert worker.run_once()
+    assert worker.run_once(job_id=job_for(engine, project).id)
     job = job_for(engine, project)
     assert job.phase == "reconcile" and job.last_error_code == "issuance_uncertain"
     assert secret not in caplog.text
@@ -215,20 +215,20 @@ def test_untrusted_exception_and_one_time_secret_are_not_persisted(setup, provis
 def test_verified_credential_rotation_versions_and_revokes_after_switch(setup, provision):
     client, engine, _, workspace, project = setup
     worker, provider, store, now = provision
-    assert worker.run_once() and worker.run_once()
+    assert worker.run_once(job_id=job_for(engine, project).id) and worker.run_once(job_id=job_for(engine, project).id)
     first = credentials(engine, project)[0]
     assert first.status == "candidate" and first.version == 1
-    assert worker.run_once()
+    assert worker.run_once(job_id=job_for(engine, project).id)
     assert credentials(engine, project)[0].status == "active"
     with Session(engine) as db:
         expires_at = now[0] + timedelta(days=7)
         enqueue_rotation(db, project, expires_at=expires_at)
         db.commit()
-    assert worker.run_once() and worker.run_once()
+    assert worker.run_once(job_id=job_for(engine, project).id) and worker.run_once(job_id=job_for(engine, project).id)
     first, second = credentials(engine, project)
     assert (first.status, second.status, second.version) == ("retiring", "active", 2)
     assert second.requested_expiry == second.confirmed_expiry and provider.revoked == []
-    assert worker.run_once()
+    assert worker.run_once(job_id=job_for(engine, project).id)
     assert provider.revoked == [(first.space, first.provider_key_id)] and store.get(first.secret_ref) is None
     assert credentials(engine, project)[0].revoked_at is not None
     assert client.get(f"/api/workspaces/{workspace}/projects/{project}").json()["provider_status"] == "pending_provisioning"
@@ -239,7 +239,7 @@ def test_failed_scope_or_health_keeps_candidate_unavailable(setup, provision):
     _, engine, *_, project = setup
     worker, provider, _, _ = provision
     provider.healthy = False
-    assert worker.run_once() and worker.run_once() and worker.run_once()
+    assert worker.run_once(job_id=job_for(engine, project).id) and worker.run_once(job_id=job_for(engine, project).id) and worker.run_once(job_id=job_for(engine, project).id)
     assert job_for(engine, project).status == "operator_review"
     assert credentials(engine, project)[0].status == "candidate"
 
@@ -247,13 +247,13 @@ def test_failed_scope_or_health_keeps_candidate_unavailable(setup, provision):
 def test_expiry_mismatch_blocks_activation(setup, provision):
     _, engine, *_, project = setup
     worker, _, _, now = provision
-    assert worker.run_once() and worker.run_once()
+    assert worker.run_once(job_id=job_for(engine, project).id) and worker.run_once(job_id=job_for(engine, project).id)
     with Session(engine) as db:
         candidate = db.scalars(select(ProjectCredential)).one()
         candidate.requested_expiry = now[0] + timedelta(days=7)
         candidate.confirmed_expiry = now[0] + timedelta(days=14)
         db.commit()
-    assert worker.run_once()
+    assert worker.run_once(job_id=job_for(engine, project).id)
     job = job_for(engine, project)
     assert job.status == "operator_review" and job.last_error_code == "expiry_mismatch"
     assert credentials(engine, project)[0].status == "candidate"
@@ -262,12 +262,14 @@ def test_expiry_mismatch_blocks_activation(setup, provision):
 def test_resolver_authorizes_before_secret_lookup_and_isolates_versions(setup, provision, monkeypatch):
     client, engine, user_id, workspace, project = setup
     worker, _, store, now = provision
-    assert worker.run_once() and worker.run_once() and worker.run_once()
+    assert worker.run_once(job_id=job_for(engine, project).id) and worker.run_once(job_id=job_for(engine, project).id) and worker.run_once(job_id=job_for(engine, project).id)
     outsider_id = login(client, "outsider")
     other_workspace = create_workspace(client, "Other")["id"]
     other_project = client.post(f"/api/workspaces/{other_workspace}/projects", json={"name": "Other"}).json()["id"]
     now[0] = utc_now() + timedelta(seconds=1)
-    assert worker.run_once() and worker.run_once() and worker.run_once()
+    other_job = job_for(engine, other_project).id
+    for _ in range(3):
+        assert worker.run_once(job_id=other_job)
     lookups, seen = [], []
     get = store.get
 
@@ -310,7 +312,7 @@ def test_resolver_authorizes_before_secret_lookup_and_isolates_versions(setup, p
         enqueue_rotation(db, project)
         db.commit()
     now[0] = utc_now() + timedelta(seconds=1)
-    assert worker.run_once() and worker.run_once() and worker.run_once()
+    assert worker.run_once(job_id=job_for(engine, project).id) and worker.run_once(job_id=job_for(engine, project).id) and worker.run_once(job_id=job_for(engine, project).id)
     with Session(engine) as db:
         assert resolver.for_project(db, db.get(User, user_id), workspace, project) is not replacement
         assert replacement.client.is_closed

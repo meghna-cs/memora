@@ -1,14 +1,49 @@
 from collections.abc import Callable
 from datetime import datetime, timedelta
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import sessionmaker
 
 from .geniffy import safe_request_id
-from .models import ProjectCredential, ProvisioningJob, as_utc, utc_now
+from .models import ProjectCredential, ProvisioningJob, Workspace, WorkspaceProject, as_utc, utc_now
 from .project_provisioning import ProviderFailure, ProvisioningProvider
 from .provider_secrets import SecretStore, SecretStoreError
+from .staging_provisioning import ActivationRejected
+
+
+def provisioning_project(db, job, approval=None, *, lock=False):
+    if job is None:
+        raise ActivationRejected("The approved provisioning job does not exist.")
+    query = select(WorkspaceProject).join(Workspace, Workspace.id == WorkspaceProject.workspace_id).where(
+        WorkspaceProject.id == job.project_id,
+    )
+    if lock:
+        # Serialize against archive/restore, while allowing credential FK checks.
+        query = query.with_for_update(of=WorkspaceProject, key_share=True)
+    project = db.scalar(query)
+    if (project is None or project.provider_space != job.target_space
+            or job.target_space != f"memora-wp-{UUID(job.project_id).hex}"
+            or approval is not None and (job.id, project.id, project.workspace_id)
+            != (approval.job_id, approval.project_id, approval.workspace_id)):
+        raise ActivationRejected("The job does not match its approved workspace, project, and reserved space.")
+    if job.phase in {"reconcile", "verify"} and (
+        not job.attempt_id or job.provider_key_name != f"memora-{job.project_id}-{job.attempt_id}"
+    ):
+        raise ActivationRejected("The job does not have a valid persisted issuance attempt.")
+    return project
+
+
+def check_archival(project, phase):
+    if project.archived_at is not None and phase in {"materialize", "issue"}:
+        raise ActivationRejected("Archived projects cannot start provisioning or issue keys.")
+
+
+def preflight_job(engine, approval):
+    with sessionmaker(engine)() as db:
+        job = db.get(ProvisioningJob, approval.job_id)
+        project = provisioning_project(db, job, approval)
+        check_archival(project, job.phase)
 
 
 def sqlite_writer(db):
@@ -22,7 +57,8 @@ class ProvisioningWorker:
 
     def __init__(self, engine, provider: ProvisioningProvider, secrets: SecretStore, *,
                  clock: Callable[[], datetime] = utc_now, lease=timedelta(minutes=2), max_failures=5,
-                 default_key_lifetime: timedelta | None = None):
+                 default_key_lifetime: timedelta | None = None, approval=None,
+                 check_secret_destination: Callable[[str], None] | None = None):
         self.sessions = sessionmaker(engine, expire_on_commit=False)
         self.provider = provider
         self.secrets = secrets
@@ -30,23 +66,46 @@ class ProvisioningWorker:
         self.lease = lease
         self.max_failures = max_failures
         self.default_key_lifetime = default_key_lifetime
+        self.approval = approval
+        self.check_secret_destination = check_secret_destination
 
-    def run_once(self, *, job_id=None) -> bool:
+    def run_once(self, *, job_id) -> bool:
+        if not job_id or self.approval is not None and job_id != self.approval.job_id:
+            raise ActivationRejected("An explicitly approved job is required.")
         job, phase = self._claim(job_id)
         if job is None:
             return False
         try:
-            if phase == "materialize":
-                trace = self.provider.materialize_space(job.target_space, external_id=f"memora-bootstrap-{job.project_id}")
-                self._finish(job, "queued", phase="issue", request_id=trace)
-            elif phase == "issue":
-                self._issue(job)
-            elif phase == "reconcile":
-                self._reconcile(job)
-            elif phase == "verify":
-                self._verify(job)
-            elif phase == "retire":
-                self._retire(job)
+            with self.sessions.begin() as guard:
+                if self.approval is not None:
+                    self.approval.verify_connection(guard.connection())
+                project = provisioning_project(guard, job, self.approval, lock=True)
+                current = guard.get(ProvisioningJob, job.id)
+                if current is None or current.lease_token != job.lease_token or as_utc(current.lease_until) <= self.clock():
+                    return False
+                provisioning_project(guard, current, self.approval)
+                check_archival(project, phase)
+                if phase == "materialize":
+                    trace = self.provider.materialize_space(job.target_space, external_id=f"memora-bootstrap-{job.project_id}")
+                    self._finish(job, "queued", phase="issue", request_id=trace)
+                elif phase == "issue":
+                    if self.check_secret_destination is not None:
+                        self._check_destination(job)
+                        guard.refresh(current)
+                        if current.lease_token != job.lease_token or as_utc(current.lease_until) <= self.clock():
+                            return False
+                    self._issue(job)
+                elif phase == "reconcile" or phase == "verify" and project.archived_at is not None:
+                    phase = "reconcile"
+                    self._reconcile(job, archived=project.archived_at is not None)
+                elif phase == "verify":
+                    self._verify(job)
+                elif phase == "retire":
+                    self._retire(job)
+        except ActivationRejected:
+            # A rejected dispatch has made no external call. Leave the durable
+            # issuance marker in place so a restart cannot speculate about it.
+            raise
         except ProviderFailure as error:
             failure = error
         except SecretStoreError as error:
@@ -64,19 +123,22 @@ class ProvisioningWorker:
     def _claim(self, job_id):
         with self.sessions.begin() as db:
             sqlite_writer(db)
+            if self.approval is not None:
+                self.approval.verify_connection(db.connection())
             now = self.clock()
             query = select(ProvisioningJob).where(
                 ProvisioningJob.status.in_(("queued", "running", "verifying", "retryable_failure")),
                 ProvisioningJob.available_at <= now,
                 or_(ProvisioningJob.lease_until.is_(None), ProvisioningJob.lease_until <= now),
             )
-            if job_id is not None:
-                query = query.where(ProvisioningJob.id == job_id)
+            query = query.where(ProvisioningJob.id == job_id)
             job = db.scalar(query.order_by(ProvisioningJob.available_at, ProvisioningJob.created_at, ProvisioningJob.id)
                             .limit(1).with_for_update(skip_locked=True))
             if job is None:
                 return None, None
             phase = job.phase
+            project = provisioning_project(db, job, self.approval)
+            check_archival(project, phase)
             if phase == "issue":
                 job.attempt_number += 1
                 job.attempt_id = str(uuid4())
@@ -93,6 +155,15 @@ class ProvisioningWorker:
             job.updated_at = now
             job.status = "verifying" if phase in {"verify", "retire"} else "running"
             return job, phase
+
+    def _candidate(self, job):
+        with self.sessions() as db:
+            candidate = db.get(ProjectCredential, job.attempt_id)
+        if candidate is not None and (candidate.project_id != job.project_id or candidate.space != job.target_space
+                                      or candidate.provider != "geniffy" or candidate.secret_ref != self._reference(job)
+                                      or candidate.status != "candidate"):
+            raise ActivationRejected("The issuance candidate does not match the approved project and reference.")
+        return candidate
 
     def _owned(self, db, job):
         sqlite_writer(db)
@@ -140,6 +211,13 @@ class ProvisioningWorker:
     def _reference(job):
         return f"project-key/{job.attempt_id}"
 
+    def _check_destination(self, job):
+        try:
+            self.check_secret_destination(self._reference(job))
+        except SecretStoreError as error:
+            raise ProviderFailure(retryable=error.retryable, issuance_rejected=True,
+                                  code="secret_store_failed") from None
+
     def _issue(self, job):
         if job.requested_expiry is not None and as_utc(job.requested_expiry) <= self.clock():
             raise ProviderFailure(issuance_rejected=True, code="requested_expiry_passed")
@@ -170,7 +248,8 @@ class ProvisioningWorker:
                                      confirmed_expiry=key.expires_at, status="candidate"))
             self._update(current, "verifying", phase="verify", request_id=response.request_id)
 
-    def _reconcile(self, job):
+    def _reconcile(self, job, *, archived=False):
+        candidate = self._candidate(job)
         key_id = job.revoked_key_id
         if key_id is None:
             matching = [key for key in self.provider.list_keys(job.target_space)
@@ -181,9 +260,7 @@ class ProvisioningWorker:
                              message="No single key could be identified for this exact space and attempt.")
                 return
             key_id = matching[0].id
-        with self.sessions() as db:
-            candidate = db.get(ProjectCredential, job.attempt_id)
-        if candidate and (candidate.status != "candidate" or candidate.provider_key_id != key_id):
+        if candidate and candidate.provider_key_id != key_id:
             self._finish(job, "operator_review", code="orphan_mismatch",
                          message="Key metadata did not match the stored credential.")
             return
@@ -197,14 +274,15 @@ class ProvisioningWorker:
                     stored = db.get(ProjectCredential, job.attempt_id)
                     stored.status, stored.revoked_at = "revoked", self.clock()
                 count = job.attempt_number
-                status = "retryable_failure" if count < self.max_failures else "operator_review"
+                status = "permanently_failed" if archived else (
+                    "retryable_failure" if count < self.max_failures else "operator_review"
+                )
                 self._update(current, status, phase="issue", code="orphan_revoked",
                              message="The orphaned key was revoked.", retry_count=count)
 
     def _verify(self, job):
-        with self.sessions() as db:
-            candidate = db.get(ProjectCredential, job.attempt_id)
-        secret = self.secrets.get(candidate.secret_ref) if candidate and candidate.status == "candidate" else None
+        candidate = self._candidate(job)
+        secret = self.secrets.get(candidate.secret_ref) if candidate else None
         if secret is None:
             self._finish(job, "queued", phase="reconcile", code="candidate_secret_missing",
                          message="The credential secret is unavailable.")
@@ -240,6 +318,9 @@ class ProvisioningWorker:
             previous = db.scalars(select(ProjectCredential).where(
                 ProjectCredential.project_id == job.project_id, ProjectCredential.status == "retiring",
             )).one()
+        if (previous.space != job.target_space or previous.provider != "geniffy"
+                or previous.secret_ref != f"project-key/{previous.id}"):
+            raise ActivationRejected("The retiring credential does not match the approved project and reference.")
         if not self._confirm_revocation(job, previous.provider_key_id):
             return
         with self.sessions.begin() as db:

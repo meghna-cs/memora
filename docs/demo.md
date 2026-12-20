@@ -1,5 +1,7 @@
 # Live demo
 
+For the separate Personal-account workspace demo, follow the [local hackathon runbook](hackathon-demo.md). It uses a new database and dedicated project spaces.
+
 ## Repeatable Geniffy workflow
 
 The fixture in demo/ reads a build artifact relative to the process working directory unless MEMORA_DEMO_ASSET_DIR is an absolute path. Tests reproduce the error, verify that a frontend-origin change is irrelevant, and verify that the configured absolute path works.

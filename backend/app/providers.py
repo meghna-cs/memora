@@ -6,6 +6,7 @@ from sqlalchemy import select
 
 from .geniffy import Geniffy
 from .models import Project, ProjectCredential, WorkspaceProject, as_utc, utc_now
+from .project_provisioning import PendingGeniffyProvisioner
 from .provider_secrets import SecretStore
 from .workspaces import member_workspace
 
@@ -87,3 +88,47 @@ class WorkspaceProviders:
         with self._lock:
             for project_id in list(self._clients):
                 self._evict(project_id)
+
+
+class AuthorizedMemoryClient:
+    """Attach the current request's authorization check to a shared project client."""
+
+    def __init__(self, client, authorize):
+        self._client = client
+        self._authorize = authorize
+        self.submission_lock = client.submission_lock
+        self.invalidate_memory = client.invalidate_memory
+
+    def read(self, path, *, params=None, ttl=15):
+        return self._client.read(path, params=params, ttl=ttl, authorize=self._authorize)
+
+    def request(self, method, path, *, params=None, body=None):
+        return self._client.request(method, path, params=params, body=body, authorize=self._authorize)
+
+
+class HackathonProviders:
+    """Local-only provider clients bound to independently restricted project keys."""
+
+    def __init__(self, project_keys, *, transport=None):
+        reservations = PendingGeniffyProvisioner()
+        self._clients = {
+            str(identifier): Geniffy(key.get_secret_value(), reservations.reserve(identifier).space,
+                                     transport, strict_space=True)
+            for identifier, key in project_keys.items()
+        }
+
+    def configured_for(self, project_id):
+        return str(project_id) in self._clients
+
+    def for_project(self, project, authorize):
+        client = self._clients.get(project.id)
+        if client is None:
+            raise HTTPException(409, "Project memory needs a restricted Geniffy credential.")
+        if client.space != project.provider_space:
+            raise HTTPException(409, "Project memory space does not match its reservation.")
+        client.verify(authorize=authorize)
+        return AuthorizedMemoryClient(client, authorize)
+
+    def close(self):
+        for client in self._clients.values():
+            client.close()

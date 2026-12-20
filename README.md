@@ -113,6 +113,8 @@ This is a local team-development application. Keep both servers on loopback. One
 
 ## Tests and build
 
+The [local hackathon runbook](docs/hackathon-demo.md) covers workspace memory in a dedicated Geniffy Personal account, including the disposable database, restricted key validation, agent setup, and cleanup.
+
 From the repository root, run the Python tests and the Node proof syntax check. Use `.venv/bin/python` in place of the Windows executable on macOS and Linux.
 
 ```powershell

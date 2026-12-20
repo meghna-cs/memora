@@ -45,7 +45,7 @@ class Geniffy:
         self.configured = bool(key)
         self.space = space
         self.client = httpx.Client(
-            base_url=ORIGIN, transport=transport, timeout=12, follow_redirects=False,
+            base_url=ORIGIN, transport=transport, timeout=12, follow_redirects=False, trust_env=not strict_space,
             headers={"Authorization": f"Bearer {key}", "X-Geniffy-Space": space},
         )
         self.scope_until = 0.0
@@ -58,9 +58,12 @@ class Geniffy:
     def close(self):
         self.client.close()
 
-    def read(self, path, *, params=None, ttl=15):
+    def read(self, path, *, params=None, ttl=15, authorize=None):
+        if authorize is not None:
+            authorize()
         query = tuple(sorted(httpx.QueryParams(params).multi_items()))
-        return self.reads.get((path, query), ttl, lambda: self.request("GET", path, params=params))
+        return self.reads.get((path, query), ttl,
+                              lambda: self.request("GET", path, params=params, authorize=authorize))
 
     def invalidate_memory(self, source_id=None, *, redact_sources=False):
         def affected(key):
@@ -72,20 +75,27 @@ class Geniffy:
 
         self.reads.invalidate(affected)
 
-    def verify(self, *, refresh=False):
+    def verify(self, *, refresh=False, authorize=None):
+        if authorize is not None:
+            authorize()
         if monotonic() < self.scope_until and not refresh:
             return
         with self.scope_lock:
             if monotonic() < self.scope_until and not refresh:
                 return
-            identity = self.request("GET", "/v1/me")
-            if identity.get("limited") is not True:
+            identity = self.request("GET", "/v1/me", authorize=authorize)
+            if (identity.get("limited") is not True
+                    or self.strict_space and identity.get("space", self.space) != self.space):
                 self._clear_authorization()
                 raise HTTPException(403, "MEMORA requires a key limited to its project space.")
+            if self.strict_space:
+                sources = self.request("GET", "/v1/sources", params={"limit": 1}, authorize=authorize)
+                if not isinstance(sources.get("sources"), list):
+                    raise HTTPException(502, "Geniffy did not confirm scoped source access.")
             self.scope_until = monotonic() + 60
             return identity
 
-    def request(self, method, path, *, params=None, body=None):
+    def request(self, method, path, *, params=None, body=None, authorize=None):
         if self.strict_space:
             url = urlsplit(path)
             if (not re.fullmatch(r"/v1/[A-Za-z0-9_/-]+", path) or "//" in path or url.query
@@ -95,6 +105,8 @@ class Geniffy:
         reject_sensitive(body)
         if not self.configured:
             raise HTTPException(503, "Configure the backend's project-scoped Geniffy key.")
+        if authorize is not None:
+            authorize()
         try:
             response = self.client.request(method, path, params=params, json=body)
         except httpx.RequestError:

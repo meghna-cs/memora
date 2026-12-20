@@ -15,7 +15,7 @@ from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import JSONResponse
 from sqlalchemy import select, text
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from . import memory
@@ -28,9 +28,10 @@ from .models import (
     Benchmark, BenchmarkInput, Category, Correction, Cue, HandoffInput, MemoryInput, Project, ProjectInput,
     ProjectMetadata, Retrieval,
 )
-from .providers import ProjectMemory, ProjectProviders
+from .providers import HackathonProviders, ProjectMemory, ProjectProviders
 from .project_provisioning import PendingGeniffyProvisioner
 from .workspace_projects import workspace_project_router
+from .workspace_memory import workspace_memory_router
 from .workspaces import workspace_router
 from .workspace_members import workspace_members_router
 from .web import WebBuild
@@ -51,6 +52,7 @@ def create_app(settings=None, *, transport=None, providers: ProjectProviders | N
     web = WebBuild(settings.web_dist) if settings.web_dist is not None else None
     engine = create_database_engine(settings.database_url)
     auth = Authentication(engine, settings)
+    hackathon = HackathonProviders(settings.hackathon_project_keys, transport=transport) if settings.hackathon_demo else None
     delivery = (InvitationDelivery(settings.invitation_from, settings.resend_api_key, transport=invitation_transport)
                 if settings.invitation_from else None)
     demo = settings.profile == "demo"
@@ -66,7 +68,8 @@ def create_app(settings=None, *, transport=None, providers: ProjectProviders | N
         try:
             try:
                 initialize_database(engine, demo_space=settings.space if demo else None,
-                                    bootstrap=isinstance(engine.pool, StaticPool), require_revision=web is not None)
+                                    bootstrap=isinstance(engine.pool, StaticPool),
+                                    require_revision=web is not None or settings.hackathon_demo)
             except (SQLAlchemyError, DatabaseSchemaError):
                 if web is None:
                     raise
@@ -76,6 +79,8 @@ def create_app(settings=None, *, transport=None, providers: ProjectProviders | N
             if delivery is not None:
                 delivery.close()
             providers.close()
+            if hackathon is not None:
+                hackathon.close()
             engine.dispose()
 
     app = FastAPI(title="MEMORA", lifespan=lifespan, docs_url=None if web else "/docs",
@@ -434,7 +439,10 @@ def create_app(settings=None, *, transport=None, providers: ProjectProviders | N
     app.include_router(auth.router())
     app.include_router(workspace_router(session, auth.current_user))
     app.include_router(workspace_members_router(session, auth.current_user, settings, delivery, auth.rate_limit))
-    app.include_router(workspace_project_router(session, auth.current_user, PendingGeniffyProvisioner()))
+    app.include_router(workspace_project_router(session, auth.current_user, PendingGeniffyProvisioner(),
+                                               memory_configured=hackathon.configured_for if hackathon else None))
+    if hackathon is not None:
+        app.include_router(workspace_memory_router(sessionmaker(engine), auth.current_user, hackathon))
     app.include_router(protected)
     if web is not None:
         app.mount("/", web, name="web")

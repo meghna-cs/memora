@@ -133,15 +133,15 @@ def worker(setup):
         store.close()
 
 
-def steps(worker, count):
+def steps(worker, count, job_id):
     for _ in range(count):
-        assert worker.run_once()
+        assert worker.run_once(job_id=job_id)
 
 
 def test_success_and_rotation_resume_vault_cleanup(setup, worker, caplog):
     client, engine, _, workspace, project = setup
     start, mock, store, clock = worker
-    steps(start(), 3)
+    steps(start(), 3, job_for(engine, project).id)
     first = credentials(engine, project)[0]
     assert first.status == "active" and first.requested_expiry == first.confirmed_expiry
     assert job_for(engine, project).provider_request_id == "req-2"
@@ -151,17 +151,18 @@ def test_success_and_rotation_resume_vault_cleanup(setup, worker, caplog):
         enqueue_rotation(db, project)
         db.commit()
     clock[0] = utc_now() + timedelta(seconds=2)
-    steps(start(), 2)
+    steps(start(), 2, job_for(engine, project).id)
     mock.store_delete_status = 503
-    steps(start(), 1)
+    steps(start(), 1, job_for(engine, project).id)
     job = job_for(engine, project)
     assert job.status == "retryable_failure" and job.revoked_key_id == first.provider_key_id
     assert job.last_error_code == "secret_store_failed"
     assert [row.status for row in credentials(engine, project)] == ["retiring", "active"]
     assert sum(method == "DELETE" for method, *_ in mock.provider_calls) == 1
+    assert client.post(f"/api/workspaces/{workspace}/projects/{project}/archive").status_code == 200
     mock.store_delete_status = 204
     clock[0] += timedelta(seconds=10)
-    steps(start(), 1)
+    steps(start(), 1, job_for(engine, project).id)
     assert [row.status for row in credentials(engine, project)] == ["revoked", "active"]
     assert job_for(engine, project).status == "ready"
     assert sum(method == "DELETE" for method, *_ in mock.provider_calls) == 1
@@ -176,17 +177,17 @@ def test_lost_issuance_response_reconciles_after_restart(setup, worker):
     _, engine, *_, project = setup
     start, mock, _, clock = worker
     mock.lose_issuance = True
-    steps(start(), 2)
+    steps(start(), 2, job_for(engine, project).id)
     job = job_for(engine, project)
     assert job.phase == "reconcile" and job.last_error_code == "issuance_uncertain" and mock.issued == 1
     assert mock.keys and not credentials(engine, project)
-    steps(start(), 1)
+    steps(start(), 1, job_for(engine, project).id)
     job = job_for(engine, project)
     assert job.status == "retryable_failure" and job.last_error_code == "orphan_revoked"
     assert [call[:2] for call in mock.provider_calls[-2:]] == [("GET", "/v1/keys"), ("DELETE", "/v1/keys/1")]
     assert mock.issued == 1 and not mock.keys
     clock[0] += timedelta(seconds=10)
-    steps(start(), 2)
+    steps(start(), 2, job_for(engine, project).id)
     assert mock.issued == 2 and job_for(engine, project).status == "ready"
 
 
@@ -201,11 +202,11 @@ def test_provider_failures_never_activate_an_unverified_key(setup, worker, fault
         mock.force_scope = f"memora-wp-{uuid4().hex}"
     else:
         mock.health_status = 401
-    steps(start(), 3)
+    steps(start(), 3, job_for(engine, project).id)
     job = job_for(engine, project)
     assert job.status == "operator_review" and job.provider_request_id
     assert mock.issued == 1 and all(row.status != "active" for row in credentials(engine, project))
-    assert not start().run_once()
+    assert not start().run_once(job_id=job_for(engine, project).id)
 
 
 @pytest.mark.parametrize("response", [
