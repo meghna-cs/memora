@@ -122,6 +122,9 @@ export function Projects({ projects, select, status }: { projects: Project[]; se
   </>;
 }
 
+type ReviewAction = 'approve' | 'reject' | 'reopen';
+const reviewActionLabels: Record<ReviewAction, string> = { approve: 'Accept', reject: 'Decline', reopen: 'Reopen' };
+
 export function Review({ base, canDecide = false }: { base: string; canDecide?: boolean }) {
   const hosted = Boolean(useContext(ProjectRouteContext));
   const available = useContext(ProjectMemoryAvailability);
@@ -130,16 +133,16 @@ export function Review({ base, canDecide = false }: { base: string; canDecide?: 
   const decided = useMemoryApi<NativeResult>(tab === 'decided' ? `${base}/review/decided` : null);
   const findings = useMemoryApi<NativeResult>(tab === 'findings' ? `${base}/review/findings` : null);
   const [item, setItem] = useState<NonNullable<NativeResult['items']>[number]>();
-  const [providerDenied, setProviderDenied] = useState(false);
+  const [providerDenied, setProviderDenied] = useState({ lessons: false, findings: false });
   const decision = useAction();
   const results = tab === 'queue' ? queue : tab === 'findings' ? findings : decided;
   const entries = tab === 'queue' ? queue.data?.items : results.data?.findings;
-  const findingId = String(item?.id ?? '');
-  const decide = (action: 'approve' | 'reject' | 'reopen') => void decision.run(async () => {
+  const reviewKind = tab === 'queue' ? 'lessons' : 'findings';
+  const decide = (id: string | number, action: ReviewAction) => void decision.run(async () => {
     try {
-      await send(`${base}/review/findings/${findingId}`, 'POST', { action });
+      await send(`${base}/review/${reviewKind}/${id}`, 'POST', { action });
     } catch (error) {
-      if (error instanceof ApiError && error.status === 409) setProviderDenied(true);
+      if (error instanceof ApiError && error.status === 409) setProviderDenied((previous) => ({ ...previous, [reviewKind]: true }));
       throw error;
     }
     queries.invalidate((path) => path === `${base}/review` || path.startsWith(`${base}/review/`));
@@ -147,6 +150,16 @@ export function Review({ base, canDecide = false }: { base: string; canDecide?: 
   }, 'Review decision saved.');
   const evidenceTitle = item?.title || item?.statement || item?.text || item?.proposal || 'Review item';
   const evidenceText = [item?.summary, item?.statement, item?.text, item?.proposal].find((value) => value && value !== evidenceTitle);
+  const decisionButtons = (id: string | number | undefined) => {
+    if (!available || !canDecide || id === undefined || !/^[1-9]\d*$/.test(String(id)) || providerDenied[reviewKind]) return null;
+    const actions: ReviewAction[] = tab === 'decided' ? ['reopen'] : ['approve', 'reject'];
+    return actions.map((action) => <button key={action} className="button small"
+      disabled={decision.pending} onClick={() => decide(id, action)}>{reviewActionLabels[action]}</button>);
+  };
+  const providerDenial = providerDenied[reviewKind] && <p className="muted">
+    This project credential cannot submit these decisions. If you have access to this space in Geniffy, use <a href={reviewUrl} target="_blank" rel="noreferrer"
+      onClick={() => refreshReviewOnReturn(base)}>Geniffy Review</a>.
+  </p>;
   return <>
     <Heading title="Review Queue" subtitle="Inspect draft lessons and past decisions before agents reuse them."
       action={!hosted && <a className="button primary" href={reviewUrl} target="_blank" rel="noreferrer" onClick={() => refreshReviewOnReturn(base)}>Open Geniffy Review <ArrowRight size={15} /></a>} />
@@ -158,11 +171,13 @@ export function Review({ base, canDecide = false }: { base: string; canDecide?: 
         {hosted && <button className="button" aria-pressed={tab === 'findings'} onClick={() => setTab('findings')}>Open findings</button>}
         <button className="button" aria-pressed={tab === 'decided'} onClick={() => setTab('decided')}>Approved and rejected findings</button></div>
       {tab === 'queue' && queue.data && <dl className="review-counts"><div><dt>Waiting</dt><dd>{queue.data.waiting ?? '—'}</dd></div><div><dt>Drafts</dt><dd>{queue.data.drafts ?? '—'}</dd></div></dl>}
+      {!item && providerDenial}
       <Feedback {...results} empty={entries?.length === 0 ? tab === 'queue' ? 'No items are waiting for review.' : 'There are no review decisions yet.' : undefined} />
       <ul className="records">{entries?.map((entry, index) => <li className="native-row review-row" key={entry.id ?? index}>
         <strong>{entry.title || entry.statement || entry.text || entry.proposal || `Review item ${entry.id ?? index + 1}`}</strong>
         <StatusTag value={entry.decision || entry.status || (tab === 'queue' ? 'queued' : 'decided')} />
         <button className="button small" onClick={() => setItem(entry)}>Inspect</button>
+        {tab === 'queue' && decisionButtons(entry.id)}
       </li>)}</ul>
     </Panel>
     {!item && <ActionResult {...decision} />}
@@ -172,10 +187,8 @@ export function Review({ base, canDecide = false }: { base: string; canDecide?: 
         <StatusTag value={item.decision || item.status || 'unknown'} />
         {evidenceText && <p>{evidenceText}</p>}
         <details className="disclosure"><summary>View Geniffy response</summary><pre className="output">{JSON.stringify(item, null, 2)}</pre></details>
-        {available && canDecide && tab !== 'queue' && /^\d+$/.test(findingId) &&
-          (providerDenied ? <p className="muted">Review decisions are unavailable for this project credential.</p> :
-            <div className="actions">{(tab === 'decided' ? ['reopen'] as const : ['approve', 'reject'] as const).map((action) =>
-              <button key={action} className="button" disabled={decision.pending} onClick={() => decide(action)}>{label(action)}</button>)}</div>)}
+        {providerDenial}
+        <div className="actions">{decisionButtons(item.id)}</div>
         <ActionResult {...decision} />
       </div>
     </Dialog>}

@@ -25,25 +25,33 @@ class DashboardProvider(OfflineMemory):
         super().__init__(*projects)
         self.findings = {space: {"id": index + 1, "status": "open", "title": f"Finding {index + 1}"}
                          for index, space in enumerate(self.names.values())}
+        self.lessons = {space: {"id": finding["id"], "status": "current", "title": "Queued lesson"}
+                        for space, finding in self.findings.items()}
         self.refuse_decisions = False
 
     def __call__(self, request):
         space, path = request.headers["X-Geniffy-Space"], request.url.path
-        if path in {"/v1/review", "/v1/findings"} or path.startswith("/v1/findings/"):
+        if path in {"/v1/review", "/v1/findings"} or path.startswith(("/v1/findings/", "/v1/lessons/")):
             assert self.bound[request.headers["Authorization"]] == space
             self.calls.append((request.method, space, path))
             finding = self.findings[space]
             if path == "/v1/review":
-                return httpx.Response(200, json={"items": [finding]})
+                items = [self.lessons[space]] if space in self.lessons else []
+                return httpx.Response(200, json={"items": items, "waiting": len(items), "drafts": 0})
             if path == "/v1/findings":
                 status = "open" if finding["status"] == "open" else "decided"
                 return httpx.Response(200, json={
                     "findings": [finding] if status == request.url.params["status"] else [],
                 })
-            assert path == f"/v1/findings/{finding['id']}/decide"
             if self.refuse_decisions:
                 return httpx.Response(403, json={"error": {"code": "out_of_scope"}})
             action = json.loads(request.content)["action"]
+            if path.startswith("/v1/lessons/"):
+                assert path == f"/v1/lessons/{self.lessons[space]['id']}/review"
+                assert action in ("approve", "reject")
+                self.lessons.pop(space)
+                return httpx.Response(200, json={"action": action})
+            assert path == f"/v1/findings/{finding['id']}/decide"
             finding["status"] = "open" if action == "reopen" else action
             return httpx.Response(200, json=finding)
         if path.startswith("/v1/sources/"):
@@ -126,6 +134,29 @@ def test_restricted_review_decision_is_unavailable_without_blocking_reads(pilot,
     assert finding == previous
     assert client.get(f"{path}/review").status_code == 200
     assert client.get(f"{path}/review/{'decided' if action == 'reopen' else 'findings'}").status_code == 200
+
+
+@pytest.mark.parametrize("action", ["approve", "reject"])
+def test_queue_lessons_can_be_decided_only_in_their_project(pilot, action):
+    client, _, _, projects, (core, _, sibling), provider, enable = pilot
+    enable(0)
+    enable(2)
+    space = provider.names[projects[0]]
+    lesson_id = provider.lessons[space]["id"]
+    endpoint = f"/review/lessons/{lesson_id}"
+    assert client.post(f"{sibling}{endpoint}", json={"action": action}).status_code == 404
+    assert client.post(f"{core}{endpoint}", json={"action": "reopen"}).status_code == 422
+    assert all(method != "POST" for method, _, _ in provider.calls)
+    provider.refuse_decisions = True
+    assert client.post(f"{core}{endpoint}", json={"action": action}).status_code == 409
+    assert client.get(f"{core}/review").json()["waiting"] == 1
+    provider.refuse_decisions = False
+    result = client.post(f"{core}{endpoint}", json={"action": action})
+    assert result.status_code == 200 and result.json() == {"action": action}
+    assert client.get(f"{core}/review").json() == {"items": [], "waiting": 0, "drafts": 0}
+    assert client.post(f"{core}{endpoint}", json={"action": action}).status_code == 404
+    assert provider.findings[space]["status"] == "open"
+    assert provider.lessons[provider.names[projects[2]]]["status"] == "current"
 
 
 def test_hosted_routes_require_registration_and_support_reads_and_writes(pilot):
@@ -383,6 +414,7 @@ def test_project_grant_is_required_and_revoked_before_provider_access(pilot):
                 assert member.get(f"{unauthorized}/{action}").status_code == 404
             assert member.post(f"{unauthorized}/search", json={"cue": "test"}).status_code == 404
         assert member.post(f"{core}/review/findings/1", json={"action": "approve"}).status_code == 403
+        assert member.post(f"{core}/review/lessons/1", json={"action": "approve"}).status_code == 403
         assert owner.delete(f"{core}/access/{user_id}").status_code == 204
         assert member.get(f"{core}/memories").status_code == 404
         assert len(provider.calls) == before

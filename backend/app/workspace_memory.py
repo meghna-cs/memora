@@ -16,6 +16,10 @@ class ReviewDecision(Input):
     action: Literal["approve", "reject", "reopen"]
 
 
+class LessonReviewDecision(Input):
+    action: Literal["approve", "reject"]
+
+
 def workspace_memory_router(session, sessions, current_user, providers, *, loopback_only):
     def project_scope(workspace_id: UUID, project_id: UUID, request: Request):
         if loopback_only:
@@ -58,9 +62,7 @@ def workspace_memory_router(session, sessions, current_user, providers, *, loopb
     router = project_memory_routes(session, sessions, get_project, connected_project, hosted=True,
                                    prefix="/api/workspaces/{workspace_id}/projects/{project_id}")
 
-    @router.post("/review/findings/{finding_id}")
-    def decide_finding(finding_id: Annotated[int, Path(gt=0)], data: ReviewDecision, request: Request,
-                       scope=Depends(project_scope)):
+    def reviewer(request: Request, scope=Depends(project_scope)):
         project, authorize = scope
 
         def authorize_reviewer():
@@ -73,7 +75,22 @@ def workspace_memory_router(session, sessions, current_user, providers, *, loopb
             return bound
 
         authorize_reviewer()
-        client = providers.bind(project, authorize_reviewer, sessions)
+        return providers.bind(project, authorize_reviewer, sessions), authorize_reviewer
+
+    def submit_review(client, authorize_reviewer, path: str, action: str):
+        try:
+            client.request("POST", path, body={"action": action})
+        except HTTPException as error:
+            if error.status_code == 403:
+                authorize_reviewer()
+                raise HTTPException(409, "Geniffy does not allow this project's restricted key to submit review decisions.") from None
+            raise
+        client.invalidate_memory()
+        return {"action": action}
+
+    @router.post("/review/findings/{finding_id}")
+    def decide_finding(finding_id: Annotated[int, Path(gt=0)], data: ReviewDecision, review=Depends(reviewer)):
+        client, authorize_reviewer = review
         status = "decided" if data.action == "reopen" else "open"
         result = client.read("/v1/findings", params={"status": status, "limit": 40}, ttl=0)
         findings = result.get("findings")
@@ -81,14 +98,17 @@ def workspace_memory_router(session, sessions, current_user, providers, *, loopb
             raise HTTPException(502, "Geniffy did not return the expected findings.")
         if not any(isinstance(item, dict) and str(item.get("id")) == str(finding_id) for item in findings):
             raise HTTPException(404, "Finding not found in this project review.")
-        try:
-            client.request("POST", f"/v1/findings/{finding_id}/decide", body={"action": data.action})
-        except HTTPException as error:
-            if error.status_code == 403:
-                authorize_reviewer()
-                raise HTTPException(409, "Geniffy does not allow this project's restricted key to decide findings.") from None
-            raise
-        client.invalidate_memory()
-        return {"action": data.action}
+        return submit_review(client, authorize_reviewer, f"/v1/findings/{finding_id}/decide", data.action)
+
+    @router.post("/review/lessons/{lesson_id}")
+    def decide_lesson(lesson_id: Annotated[int, Path(gt=0)], data: LessonReviewDecision, review=Depends(reviewer)):
+        client, authorize_reviewer = review
+        result = client.read("/v1/review", ttl=0)
+        items = result.get("items")
+        if not isinstance(items, list):
+            raise HTTPException(502, "Geniffy did not return the expected review queue.")
+        if not any(isinstance(item, dict) and str(item.get("id")) == str(lesson_id) for item in items):
+            raise HTTPException(404, "Lesson not found in this project review queue.")
+        return submit_review(client, authorize_reviewer, f"/v1/lessons/{lesson_id}/review", data.action)
 
     return router

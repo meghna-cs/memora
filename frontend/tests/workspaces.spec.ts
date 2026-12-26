@@ -167,6 +167,55 @@ test('project memory panel renders workspace save and recall responses', async (
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
 });
 
+test('project owners can accept and decline queued Geniffy lessons', async ({ page }) => {
+  test.skip(!process.env.MEMORA_TEST_LOCAL_BACKEND, 'Enable the isolated local FastAPI server for this check.');
+  await signUpAndLogin(page, 'review-owner');
+  await createWorkspace(page, 'Review workspace');
+  await page.getByRole('button', { name: 'Create project' }).click();
+  const create = page.getByRole('dialog', { name: 'Create project' });
+  await create.getByLabel('Project name').fill('Review project');
+  await create.getByRole('button', { name: 'Create project' }).click();
+  const href = await page.getByRole('link', { name: /Review project/ }).getAttribute('href');
+  if (!href) throw new Error('Missing workspace project link');
+  const endpoint = href.replace(/^\/app/, '/api');
+
+  let items = [
+    { id: 11, title: 'Current lesson', status: 'current' },
+    { id: 12, title: 'Draft lesson', status: 'draft' },
+    { id: 13, title: 'Provider-protected lesson', status: 'current' },
+  ];
+  await page.route(`**${endpoint}`, async (route) => {
+    const response = await route.fetch();
+    await route.fulfill({ response, json: { ...(await response.json()), memory_configured: true } });
+  });
+  await page.route(`**${endpoint}/review`, (route) => route.fulfill({ json: { items, waiting: items.length, drafts: 1 } }));
+  await page.route(`**${endpoint}/review/lessons/*`, (route) => {
+    const id = Number(route.request().url().split('/').at(-1));
+    const action = id === 12 ? 'reject' : 'approve';
+    expect(route.request().method()).toBe('POST');
+    expect(route.request().postDataJSON()).toEqual({ action });
+    if (id === 13) return route.fulfill({ status: 409, json: { detail: 'Project credential cannot decide lessons.' } });
+    items = items.filter((item) => item.id !== id);
+    return route.fulfill({ json: { action } });
+  });
+  await page.goto(`${href}/review`);
+
+  const current = page.getByRole('listitem').filter({ hasText: 'Current lesson' });
+  await current.getByRole('button', { name: 'Accept', exact: true }).click();
+  await expect(current).toHaveCount(0);
+
+  const draft = page.getByRole('listitem').filter({ hasText: 'Draft lesson' });
+  await draft.getByRole('button', { name: 'Inspect' }).click();
+  await page.getByRole('dialog', { name: 'Geniffy evidence' }).getByRole('button', { name: 'Decline' }).click();
+  await expect(draft).toHaveCount(0);
+
+  const protectedLesson = page.getByRole('listitem').filter({ hasText: 'Provider-protected lesson' });
+  await protectedLesson.getByRole('button', { name: 'Accept', exact: true }).click();
+  await expect(protectedLesson).toBeVisible();
+  await expect(protectedLesson.getByRole('button', { name: 'Accept', exact: true })).toHaveCount(0);
+  await expect(page.getByRole('link', { name: 'Geniffy Review' })).toBeVisible();
+});
+
 test('workspace creation, selection, rename and membership isolation in the authenticated app', async ({ page }) => {
   test.skip(!process.env.MEMORA_TEST_LOCAL_BACKEND, 'Enable the isolated local FastAPI server for this check.');
   const email = await signUpAndLogin(page, 'workspace-owner');
