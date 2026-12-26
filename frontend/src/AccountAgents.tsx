@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { Terminal as TerminalIcon, Cable, Check, Copy, KeyRound, Layers3, Plug, ShieldCheck } from 'lucide-react';
 import { accountClients as clients, type ClientId } from './account-clients';
 import { setup, state, when, type Connection } from './AgentConnections';
@@ -97,6 +97,15 @@ export function AccountAgents({ workspaces, now }: { workspaces: Workspace[]; no
   const [copied, setCopied] = useState(false);
   const [confirmClose, setConfirmClose] = useState(false);
   const rows = list.data ?? [];
+  const awaitingHandshake = !list.error &&
+    rows.some((row) => !row.revoked_at && row.connected_at == null && row.expires_at > now);
+  useEffect(() => {
+    if (!awaitingHandshake) return;
+    const timer = window.setInterval(() => {
+      if (!document.hidden) queries.refreshActive((path) => path === accountPath);
+    }, 15000);
+    return () => window.clearInterval(timer);
+  }, [awaitingHandshake]);
   const visibleRows = [
     ...rows.filter((row) => row.revoked_at == null),
     ...rows.filter((row) => row.revoked_at != null)
@@ -108,7 +117,7 @@ export function AccountAgents({ workspaces, now }: { workspaces: Workspace[]; no
   const denied = list.errorStatus === 401 || list.errorStatus === 403;
   const endpoint = window.location.origin + '/api/mcp/account';
   const guide = current && setup(client, endpoint, current.id.replaceAll('-', ''));
-  const refresh = () => queries.invalidate((path) => path === accountPath);
+  const refresh = () => queries.refreshActive((path) => path === accountPath);
   const [localStatus, setLocalStatus] = useState<Record<string, { message: string; reported: number }>>({});
   function report(row: Account, message: string) {
     setLocalStatus((previous) => ({ ...previous, [row.id]: { message, reported: Date.now() / 1000 } }));
@@ -145,7 +154,7 @@ export function AccountAgents({ workspaces, now }: { workspaces: Workspace[]; no
       credential.current = 'memora_account_' + row.id + '.' + secret;
       draft.current = null;
       open(row);
-      refresh();
+      queries.invalidate((path) => path === accountPath);
     } finally { creating.current = false; }
   }
 
@@ -173,9 +182,9 @@ export function AccountAgents({ workspaces, now }: { workspaces: Workspace[]; no
     <Panel title="Your account connections" description="A successful handshake confirms the client authenticated. Agents may disconnect between requests."
       action={<button className="button small" disabled={list.refreshing} onClick={refresh}>Refresh account connections</button>}>
       <Feedback {...list} />
-      {!list.error && list.data && <p className="connection-total"><span className="status-dot" />{rows.filter((r) => status(r) === 'Connected').length} authenticated</p>}
-      {!list.error && list.data && !rows.length && <p className="hub-empty">Choose a client above to create your first connection.</p>}
-      {!list.error && visibleRows.length > 0 && <ConnectionList>
+      {list.data && <p className="connection-total"><span className="status-dot" />{rows.filter((r) => status(r) === 'Connected').length} authenticated</p>}
+      {list.data && !rows.length && <p className="hub-empty">Choose a client above to create your first connection.</p>}
+      {visibleRows.length > 0 && <ConnectionList>
         {visibleRows.map((row) => <article key={row.id} className="managed-agent">
           <header><div><h3>{clients.find((item) => item.id === row.agent)?.name ?? 'Agent'} <small>{row.id.slice(0, 8)}</small></h3></div>
             <span className={'tag ' + (status(row) === 'Connected' ? 'mint' : '')}>{status(row)}</span></header>
@@ -232,7 +241,9 @@ export function AccountAgents({ workspaces, now }: { workspaces: Workspace[]; no
     {removing && <Dialog title="Revoke agent?" close={() => remove(undefined)}>
       <p>Revoke access to all projects for connection {removing.id.slice(0,8)}?</p>
       <button className="button danger" disabled={action.pending} onClick={() => void action.run(async () => {
-        await api(accountPath + '/' + removing.id, { method: 'DELETE' }); remove(undefined); refresh();
+        await api(accountPath + '/' + removing.id, { method: 'DELETE' });
+        remove(undefined);
+        queries.invalidate((path) => path === accountPath);
       })}>Revoke all access</button><ActionResult {...action} />
     </Dialog>}
     {!selected && !removing && <ActionResult {...action} />}

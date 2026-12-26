@@ -1,4 +1,4 @@
-import { AccountAgents, accountPath } from './AccountAgents';
+import { AccountAgents } from './AccountAgents';
 import { useEffect, useState } from 'react';
 import { AgentConnections, type Connection } from './AgentConnections';
 import { api, date, queries, useApi } from './api';
@@ -19,27 +19,32 @@ export function AccountAgentConnections({ workspaces }: { workspaces: { id: stri
   const [projectId, setProjectId] = useState('');
   const [legacySetup, showLegacySetup] = useState(false);
   const [now, setNow] = useState(() => Date.now() / 1000);
+  const awaitingHandshake = !directory.error &&
+    directory.data?.some((row) => row.connected_at == null && row.expires_at > now);
   useEffect(() => {
     const timer = window.setInterval(() => {
       setNow(Date.now() / 1000);
-      if (!document.hidden) queries.invalidate((path) => path === '/agent-connections' || path === accountPath);
+      if (awaitingHandshake && !document.hidden) {
+        queries.refreshActive((path) => path === '/agent-connections');
+      }
     }, 15000);
     return () => window.clearInterval(timer);
-  }, []);
+  }, [awaitingHandshake]);
   const workspace = workspaces.find((entry) => entry.id === workspaceId);
   const base = workspace ? '/workspaces/' + encodeURIComponent(workspace.id) + '/projects' : null;
   const projects = useApi<WorkspaceProjectInfo[]>(base);
   const visibleProjects = projects.error ? [] : projects.data?.filter((project) => !project.archived_at) ?? [];
   const project = visibleProjects.find((entry) => entry.id === projectId);
-  const rows = directory.error ? [] : directory.data?.filter((row) => row.expires_at > now) ?? [];
+  const rows = directory.data?.filter((row) => row.expires_at > now) ?? [];
   const authenticated = rows.filter((row) => row.connected_at != null).length;
   const revoking = rows.find((row) => row.id === revokingId);
   return <>
 
     <AccountAgents workspaces={workspaces} now={now} />
-    <Panel title="Legacy project connections">
+    <Panel title="Legacy project connections" action={<button className="button small" disabled={directory.refreshing}
+      onClick={() => queries.refreshActive((path) => path === '/agent-connections')}>Refresh legacy connections</button>}>
       <Feedback {...directory} empty={directory.data && !rows.length ? 'No active connections.' : undefined} />
-      {directory.data && !directory.error && <p>{authenticated} authenticated {authenticated === 1 ? 'connection' : 'connections'}</p>}
+      {directory.data && <p>{authenticated} authenticated {authenticated === 1 ? 'connection' : 'connections'}</p>}
       {rows.length > 0 && <ul className="records">{rows.map((row) => <li className="compact-row" key={row.id}>
         <div><strong>{row.agent ? clientNames[row.agent] : 'Unspecified client'}</strong> · {row.connected_at ? 'Connected' : 'Awaiting setup'}
           <p>{row.workspace_name} / {row.project_name}</p>

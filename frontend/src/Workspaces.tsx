@@ -56,13 +56,17 @@ export function Workspaces({ account, demoAccess }: { account: DashboardAccount;
   const list = useApi<WorkspaceInfo[]>('/workspaces');
   const detail = useApi<WorkspaceInfo>(workspaceId ? `/workspaces/${encodeURIComponent(workspaceId)}` : null);
   const selected = detail.data;
-  const projectBase = selected && !membersPage ? `/workspaces/${encodeURIComponent(selected.id)}/projects` : null;
+  const workspaceDenied = detail.errorStatus !== undefined && [401, 403, 404].includes(detail.errorStatus);
+  // Each endpoint authorizes independently. Render project content only after
+  // the workspace request confirms access.
+  const projectBase = workspaceId && !membersPage && !workspaceDenied
+    ? `/workspaces/${encodeURIComponent(workspaceId)}/projects` : null;
   const [memoryRevision, setMemoryRevision] = useState(0);
   const [projectListRevision, setProjectListRevision] = useState(0);
   const projects = useApi<WorkspaceProjectInfo[]>(projectBase, projectListRevision);
   const project = useApi<WorkspaceProjectInfo>(projectBase && projectId ? `${projectBase}/${encodeURIComponent(projectId)}` : null, memoryRevision);
-  const setup = project.data?.memory_setup;
-  const listPending = !projectId && Boolean(projects.data?.some(({ memory_setup }) =>
+  const setup = project.error ? undefined : project.data?.memory_setup;
+  const listPending = !projectId && !projects.error && Boolean(projects.data?.some(({ memory_setup }) =>
     memory_setup === 'queued' || memory_setup === 'provisioning' || memory_setup === 'retrying'));
   useEffect(() => {
     if (setup !== 'queued' && setup !== 'provisioning' && setup !== 'retrying') return;

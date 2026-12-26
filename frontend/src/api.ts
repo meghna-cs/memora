@@ -75,7 +75,7 @@ export async function api<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(`/api${path}`, {
     ...init, headers, credentials: 'same-origin',
   });
-  if (response.headers.get('X-MEMORA-Session') === 'invalid' && path !== '/auth/me') {
+  if (!init?.signal?.aborted && response.headers.get('X-MEMORA-Session') === 'invalid' && path !== '/auth/me') {
     window.dispatchEvent(new Event('memora:session-invalid'));
   }
   if (response.status === 204) return undefined as T;
@@ -189,8 +189,13 @@ export function refreshReviewOnReturn(base: string) {
 }
 
 export function useMemoryApi<T>(path: string | null) {
-  return useApi<T>(useContext(ProjectMemoryAvailability) ? path : null);
+  const available = useContext(ProjectMemoryAvailability);
+  const policy = path && /\/(?:memories|facts|handoffs|analytics|activity|workflows)(?:\/|\?|$)/.test(path)
+    ? memoryReadPolicy : defaultPolicy;
+  return useApi<T>(available ? path : null, 0, policy);
 }
+
+const memoryReadPolicy: QueryPolicy = { staleMs: 60_000, expireMs: defaultPolicy.expireMs };
 
 export function useApi<T>(path: string | null, revision = 0, policy: QueryPolicy = defaultPolicy) {
   const { spaces, access } = useContext(QueryContext);
@@ -204,12 +209,12 @@ export function useApi<T>(path: string | null, revision = 0, policy: QueryPolicy
     const force = last.current.entry === entry && last.current.revision !== revision;
     last.current = { entry, revision };
     if (!entry) return;
-    void queries.ensure(entry, async () => {
-      if (entry.path !== '/geniffy/status') return api<T>(entry.path);
+    void queries.ensure(entry, async (signal) => {
+      if (entry.path !== '/geniffy/status') return api<T>(entry.path, { signal });
       // The backend only returns health fields for the authorized demo account.
       const { connected, space, key_configured, message, expires_at, expiry_source, auth_failed } =
-        await api<Status>(entry.path);
-      if (auth_failed) queries.clearAuthorization();
+        await api<Status>(entry.path, { signal });
+      if (auth_failed && !signal.aborted) queries.clearAuthorization();
       return { connected, space, key_configured, message, expires_at, expiry_source, auth_failed };
     }, force);
   }, [entry, revision]);

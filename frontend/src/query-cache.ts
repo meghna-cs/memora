@@ -24,7 +24,7 @@ export function queryScope(projectId: string | null, space: string | null, acces
   ]);
 }
 
-type Loader = () => Promise<unknown>;
+type Loader = (signal: AbortSignal) => Promise<unknown>;
 type Listener = () => void;
 const pending: QueryState<never> = { loading: true };
 const disabled: QueryState<never> = { loading: false };
@@ -35,11 +35,13 @@ interface Entry {
   scope: string;
   state: QueryState<unknown>;
   updatedAt: number | null;
+  invalidated?: boolean;
   generation: number;
   policy: QueryPolicy;
   listeners: Set<Listener>;
   load?: Loader;
   flight?: Promise<void>;
+  controller?: AbortController;
 }
 
 export class ApiError extends Error {
@@ -105,18 +107,21 @@ export class QueryCache {
   ensure(entry: Entry, load: Loader, force = false): Promise<void> {
     entry.load = load;
     if (entry.flight) return entry.flight;
-    if (!force && entry.updatedAt !== null && !this.expired(entry) &&
+    if (!force && !entry.invalidated && entry.updatedAt !== null && !this.expired(entry) &&
         this.now() - entry.updatedAt < entry.policy.staleMs) return Promise.resolve();
     const generation = entry.generation;
+    const controller = new AbortController();
+    entry.controller = controller;
     const data = this.expired(entry) ? undefined : entry.state.data;
     if (data === undefined) entry.updatedAt = null;
     this.publish(entry, { data, loading: data === undefined, refreshing: data !== undefined });
     const flight = Promise.resolve().then(() => {
       if (entry.generation !== generation) return;
-      return load();
+      return load(controller.signal);
     }).then((result) => {
       if (entry.generation !== generation) return;
       entry.updatedAt = this.now();
+      entry.invalidated = false;
       this.publish(entry, { data: result, loading: false });
     }, (error: unknown) => {
       if (entry.generation !== generation) return;
@@ -138,7 +143,10 @@ export class QueryCache {
         errorStatus: error instanceof ApiError ? error.status : undefined,
       });
     }).finally(() => {
-      if (entry.flight === flight) entry.flight = undefined;
+      if (entry.flight === flight) {
+        entry.flight = undefined;
+        entry.controller = undefined;
+      }
     });
     entry.flight = flight;
     return flight;
@@ -148,8 +156,12 @@ export class QueryCache {
     refresh = true) {
     for (const entry of this.entries.values()) {
       if (!match(entry.path, entry.scope)) continue;
-      const data = update ? update(entry.state.data, entry.path) : entry.state.data;
+      const previous = this.expired(entry) ? undefined : entry.state.data;
+      const data = update ? update(previous, entry.path) : previous;
+      const updatedAt = data === undefined ? null : data === previous ? entry.updatedAt : this.now();
       this.reset(entry);
+      entry.updatedAt = updatedAt;
+      entry.invalidated = true;
       this.publish(entry, { data, loading: data === undefined });
       if (refresh && entry.listeners.size && entry.load) void this.ensure(entry, entry.load, true);
     }
@@ -172,6 +184,12 @@ export class QueryCache {
     }
   }
 
+  refreshActive(match: (path: string) => boolean) {
+    for (const entry of this.entries.values()) {
+      if (entry.listeners.size && entry.load && match(entry.path)) void this.ensure(entry, entry.load, true);
+    }
+  }
+
   private expired(entry: Entry) {
     return entry.updatedAt !== null && this.now() - entry.updatedAt >= entry.policy.expireMs;
   }
@@ -179,7 +197,10 @@ export class QueryCache {
   private reset(entry: Entry) {
     entry.generation++;
     entry.updatedAt = null;
+    entry.invalidated = false;
     entry.flight = undefined;
+    entry.controller?.abort();
+    entry.controller = undefined;
   }
 
   private publish(entry: Entry, state: QueryState<unknown>) {

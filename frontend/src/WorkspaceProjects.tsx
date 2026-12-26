@@ -129,11 +129,15 @@ export function WorkspaceProjects({ workspaceId, projectId, canManage, list, det
 
   return <>
     {projectId ? <>
-      <Heading context title={project?.name ?? 'Project details'} subtitle="Project settings and engineering memory." action={project && canManage && <div className="actions">
-        <button className="button" onClick={() => { setNotice(''); setEditing(true); }}>Edit project</button>
-        <button className="button" disabled={action.pending} onClick={() => setArchived(!project.archived_at)}>
-          {project.archived_at ? 'Restore project' : 'Archive project'}
-        </button>
+      <Heading context title={project?.name ?? 'Project details'} subtitle="Project settings and engineering memory." action={project && endpoint && <div className="actions">
+        <button className="button" onClick={() => queries.refreshActive((path) =>
+          path === endpoint || path.startsWith(`${endpoint}/`))}>Refresh project data</button>
+        {canManage && <>
+          <button className="button" onClick={() => { setNotice(''); setEditing(true); }}>Edit project</button>
+          <button className="button" disabled={action.pending} onClick={() => setArchived(!project.archived_at)}>
+            {project.archived_at ? 'Restore project' : 'Archive project'}
+          </button>
+        </>}
       </div>} />
       {!project ? <Panel title="Project details"><Feedback {...detail} /></Panel> : <>
         <Feedback {...detail} />

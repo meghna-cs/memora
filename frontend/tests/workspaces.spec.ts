@@ -297,6 +297,80 @@ test('disconnected project shows its pages and reuses shared reads on navigation
   expect(errors).toEqual([]);
 });
 
+test('project deep links start independent reads and warm Overview returns without requests', async ({ page }) => {
+  const workspacePath = '/api/workspaces/w';
+  const projectPath = workspacePath + '/projects/p';
+  const reads: string[] = [];
+  const workspace = { id: 'w', name: 'Fixture workspace', role: 'owner' };
+  const project = { id: 'p', workspace_id: 'w', name: 'Parallel project', provider_status: 'pending_provisioning' };
+  let releaseWorkspace!: () => void;
+  const workspaceGate = new Promise<void>((resolve) => { releaseWorkspace = resolve; });
+  await page.route('**/api/**', async (route) => {
+    const path = new URL(route.request().url()).pathname;
+    reads.push(path);
+    if (path === '/api/auth/me') return route.fulfill({ json: { id: 'fixture', email: 'owner@example.com' } });
+    if (path === '/api/workspaces') return route.fulfill({ json: [workspace] });
+    if (path === workspacePath) {
+      await workspaceGate;
+      return route.fulfill({ json: workspace });
+    }
+    if (path === workspacePath + '/projects') return route.fulfill({ json: [project] });
+    if (path === projectPath) return route.fulfill({ json: project });
+    if (path === projectPath + '/benchmarks') return route.fulfill({ json: [] });
+    return route.fulfill({ json: { items: [] } });
+  });
+  await page.goto('/app/workspaces/w/projects/p');
+  try {
+    await expect.poll(() => reads.includes(projectPath), { timeout: 3000 }).toBe(true);
+    await expect(page.getByRole('heading', { name: 'Parallel project' })).toHaveCount(0);
+    expect(reads).toContain(workspacePath + '/projects');
+  } finally {
+    releaseWorkspace();
+  }
+  await expect(page.getByText('No dashboard retrievals recorded.')).toBeVisible();
+  expect([...reads].sort()).toEqual([
+    '/api/auth/me', '/api/workspaces', workspacePath, workspacePath + '/projects',
+    projectPath, projectPath + '/benchmarks', projectPath + '/retrievals',
+  ].sort());
+  const coldReads = reads.length;
+  const nav = page.getByRole('navigation', { name: 'Project navigation' });
+  await nav.getByRole('link', { name: 'Learned Facts' }).click();
+  await expect(page.getByRole('heading', { name: 'Learned Facts', exact: true })).toBeVisible();
+  await nav.getByRole('link', { name: 'Overview' }).click();
+  await expect(page.getByText('No dashboard retrievals recorded.')).toBeVisible();
+  expect(reads.slice(coldReads)).toEqual([]);
+  console.log(`Project navigation API reads: ${coldReads} cold, ${reads.length - coldReads} across tab switch and Overview revisit.`);
+});
+
+test('settled agent connections stay idle until explicitly refreshed', async ({ page }) => {
+  await page.clock.install();
+  const path = '/api/account-agent-connections';
+  let accountReads = 0;
+  let legacyReads = 0;
+  await page.route('**/api/**', async (route) => {
+    const url = new URL(route.request().url()).pathname;
+    if (url === '/api/auth/me') return route.fulfill({ json: { id: 'fixture', email: 'owner@example.com' } });
+    if (url === path) {
+      accountReads++;
+      return route.fulfill({ json: [{ id: 'verified', agent: 'codex', projects: [],
+        connected_at: 1, expires_at: 4102444800 }] });
+    }
+    if (url === '/api/agent-connections') legacyReads++;
+    return route.fulfill({ json: [] });
+  });
+  await page.goto('/app/agent-connections');
+  await expect(page.getByText('1 authenticated', { exact: true })).toBeVisible();
+  await expect(page.getByText('No active connections.')).toBeVisible();
+  await page.clock.runFor(31_000);
+  expect([accountReads, legacyReads]).toEqual([1, 1]);
+  const refreshed = page.waitForResponse((response) => new URL(response.url()).pathname === path);
+  await page.getByRole('button', { name: 'Refresh account connections' }).click();
+  await refreshed;
+  await expect(page.getByText('1 authenticated', { exact: true })).toBeVisible();
+  expect([accountReads, legacyReads]).toEqual([2, 1]);
+  console.log('Agent Connections API reads: 2 initial, 0 over 31 seconds idle, 1 explicit refresh.');
+});
+
 test('workspace projects can be managed without provisioning or crossing workspace boundaries', async ({ page }) => {
   test.skip(!process.env.MEMORA_TEST_LOCAL_BACKEND, 'Enable the isolated local FastAPI server for this check.');
   await signUpAndLogin(page, 'project-owner');
@@ -507,6 +581,7 @@ test('two accounts share projects through an invitation and can transfer ownersh
     await invitee.getByLabel('Confirm password').fill(password);
     await invitee.getByRole('button', { name: 'Create account' }).click();
     await expect(invitee).toHaveURL(/\/login$/);
+    await expect(invitee.getByRole('heading', { name: 'Log in to MEMORA' })).toBeVisible();
     await invitee.getByLabel('Email').fill(email);
     await invitee.getByLabel('Password', { exact: true }).fill(password);
     await invitee.getByRole('button', { name: 'Log in' }).click();

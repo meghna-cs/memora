@@ -118,3 +118,51 @@ test('membership loss clears cached roster and projects for the affected workspa
   expect(cache.snapshot(projects).data).toBeUndefined();
   expect(cache.snapshot(unrelated).data).toEqual(['loaded']);
 });
+
+test('explicit refresh deduplicates while a visible request is in flight', async () => {
+  const cache = new QueryCache();
+  const row = cache.entry(path, scope)!;
+  cache.subscribe(row, () => {});
+  let calls = 0;
+  let finish!: (data: string[]) => void;
+  const deferred = new Promise<string[]>((resolve) => { finish = resolve; });
+  await cache.ensure(row, async () => ['saved']);
+  const flight = cache.ensure(row, () => { calls++; return deferred; }, true);
+  cache.refreshActive(() => true);
+  cache.refreshActive(() => true);
+  expect(cache.snapshot(row)).toEqual({ data: ['saved'], loading: false, refreshing: true });
+  finish(['updated']);
+  await flight;
+  expect(calls).toBe(1);
+  expect(cache.snapshot(row).data).toEqual(['updated']);
+});
+
+test('invalidation keeps the original expiry when refresh fails', async () => {
+  let now = 0;
+  const cache = new QueryCache(() => now);
+  const row = cache.entry(path, scope, { staleMs: 30, expireMs: 90 })!;
+  await cache.ensure(row, async () => ['saved']);
+  now = 25;
+  cache.invalidate(() => true);
+  await cache.ensure(row, async () => { throw new Error('Unavailable'); });
+  expect(cache.snapshot(row).data).toEqual(['saved']);
+  now = 90;
+  expect(cache.snapshot(row)).toEqual({ loading: true });
+});
+
+test('ending an account scope aborts outstanding reads and discards their results', async () => {
+  const cache = new QueryCache();
+  const row = cache.entry(path, queryScope('memora', null, { userId: 'old', authorizationVersion: '1' }))!;
+  let signal!: AbortSignal;
+  let finish!: (data: string[]) => void;
+  const deferred = new Promise<string[]>((resolve) => { finish = resolve; });
+  const flight = cache.ensure(row, (requestSignal) => { signal = requestSignal; return deferred; });
+  await Promise.resolve();
+  cache.clear();
+  expect(signal.aborted).toBe(true);
+  finish(['private']);
+  await flight;
+  const next = cache.entry(path, queryScope('memora', null, { userId: 'new', authorizationVersion: '1' }))!;
+  expect(cache.snapshot(row).data).toBeUndefined();
+  expect(cache.snapshot(next).data).toBeUndefined();
+});
