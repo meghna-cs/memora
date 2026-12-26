@@ -45,8 +45,8 @@ function ProtectedDashboard({ workspaces = false }: { workspaces?: boolean }) {
 
 export function Site() {
   return <Routes>
-    <Route index element={<Homepage />} />
     <Route element={<AuthProvider />}>
+      <Route index element={<Homepage />} />
       <Route path="login" element={<AccountPage key="login" mode="login" />} />
       <Route path="signup" element={<AccountPage key="signup" mode="signup" />} />
       <Route path="invitations/accept" element={<InvitationPage mode="accept" />} />

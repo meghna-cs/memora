@@ -1,7 +1,7 @@
 import { ArrowLeft, ArrowRight, ArrowUpRight, CircleAlert, Network } from 'lucide-react';
 import { LandingContent } from './LandingContent';
 import { useLandingMotion } from './useLandingMotion';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import type { FormEvent, ReactNode } from 'react';
 import { Link, Navigate, useLocation, useNavigate } from 'react-router-dom';
 import { register, useAuth } from './auth';
@@ -21,7 +21,7 @@ function SiteHeader() {
     <div className="public-width public-header-inner">
       <div className="header-brand-slot" data-magnet><Wordmark /></div>
       <nav className="public-nav" aria-label="Product navigation">{productLinks.map(([label, anchor]) =>
-        <a key={anchor} href={`/${anchor}`}>{label}</a>)}</nav>
+        <Link key={anchor} to={`/${anchor}`}>{label}</Link>)}</nav>
       <div className="public-account-links">
         <span className="header-control-slot" data-magnet><Link className="public-login" to="/login">Login</Link></span>
         <span className="header-control-slot" data-magnet><Link className="public-button header-cta" to="/signup">Get started <ArrowUpRight size={14} aria-hidden="true" /></Link></span>
@@ -35,7 +35,7 @@ function SiteFooter() {
     <div className="public-width public-footer-inner">
       <div><Wordmark /><p>Engineering memory across agents and sessions</p></div>
       <nav aria-label="Footer navigation">
-        <a href="/#product">Product</a>
+        <Link to="/#product">Product</Link>
         <a href={`${repository}/blob/main/docs/setup.md`}>Documentation <ArrowUpRight size={13} aria-hidden="true" /></a>
         <a href={repository}>GitHub <ArrowUpRight size={13} aria-hidden="true" /></a>
       </nav>
@@ -45,6 +45,11 @@ function SiteFooter() {
 
 export function Homepage() {
   const motion = useLandingMotion();
+  const { hash } = useLocation();
+  useEffect(() => {
+    const section = productLinks.find(([, anchor]) => anchor === hash)?.[1];
+    if (section) document.getElementById(section.slice(1))?.scrollIntoView();
+  }, [hash]);
   return <div ref={motion} className="public-site motion-landing">
     <div className="landing-light" aria-hidden="true" />
     <a className="skip-link" href="#public-content">Skip to content</a>

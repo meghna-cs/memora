@@ -1,5 +1,5 @@
 import { createContext, useContext, useEffect, useRef, useState } from 'react';
-import { Outlet } from 'react-router-dom';
+import { Outlet, useLocation } from 'react-router-dom';
 import { api, queries } from './api';
 import { ApiError } from './query-cache';
 
@@ -31,6 +31,7 @@ export function register(email: string, password: string, signupCode?: string) {
 }
 
 export function AuthProvider() {
+  const needsSession = useLocation().pathname !== '/';
   const [user, setUser] = useState<Identity | null>();
   const [error, setError] = useState('');
   const revision = useRef(0);
@@ -70,16 +71,19 @@ export function AuthProvider() {
       checkedAt.current = Date.now();
       update(null);
     }
-    restore();
-    window.addEventListener('focus', restore);
+    if (needsSession) {
+      restore();
+      window.addEventListener('focus', restore);
+    }
     window.addEventListener('memora:session-invalid', expired);
     return () => {
       revision.current++;
       window.removeEventListener('focus', restore);
       window.removeEventListener('memora:session-invalid', expired);
-      queries.clear();
     };
-  }, []);
+  }, [needsSession]);
+
+  useEffect(() => () => queries.clear(), []);
 
   const login = async (email: string, password: string) => {
     const result = await api<Identity>('/auth/login', { method: 'POST', body: JSON.stringify({ email, password }) });

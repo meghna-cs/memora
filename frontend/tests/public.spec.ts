@@ -71,6 +71,46 @@ test('public homepage renders, links to key sections, and makes no API requests'
   await expect(page).toHaveURL(`${publicSite}/signup`);
 });
 
+test('navigating through the public homepage keeps the workspace session warm', async ({ page }) => {
+  const documents: string[] = [];
+  const reads: string[] = [];
+  await page.clock.setFixedTime(new Date());
+  page.on('request', (request) => {
+    if (request.resourceType() === 'document') documents.push(request.url());
+  });
+  await page.route('**/api/**', async (route) => {
+    const path = new URL(route.request().url()).pathname;
+    reads.push(path);
+    if (path === '/api/auth/me') return route.fulfill({ json: { id: 'warm-user', email: 'member@example.com' } });
+    return route.fulfill({ json: [{ id: 'w', name: 'Warm workspace', role: 'owner' }] });
+  });
+  await page.goto('/app/workspaces');
+  await expect(page.getByRole('link', { name: /Warm workspace/ })).toBeVisible();
+  await page.getByRole('link', { name: 'MEMORA home' }).click();
+  await expect(page.getByRole('heading', { level: 1 })).toContainText('Your AI forgets.');
+  await page.getByRole('navigation', { name: 'Product navigation' }).getByRole('link', { name: 'Product', exact: true }).click();
+  await expect(page).toHaveURL(/\/#product$/);
+  await page.getByRole('banner').getByRole('link', { name: 'Login' }).click();
+  await expect(page).toHaveURL(/\/app\/workspaces$/);
+  await expect(page.getByRole('link', { name: /Warm workspace/ })).toBeVisible();
+  expect(documents).toHaveLength(1);
+  expect(reads).toEqual(['/api/auth/me', '/api/workspaces']);
+});
+
+test('product links from the login page navigate without a new document', async ({ page }) => {
+  await page.route('**/api/auth/me', (route) => route.fulfill({ status: 401, json: {} }));
+  const documents: string[] = [];
+  page.on('request', (request) => {
+    if (request.resourceType() === 'document') documents.push(request.url());
+  });
+  await page.goto('/login');
+  await expect(page.getByRole('heading', { name: 'Log in to MEMORA' })).toBeVisible();
+  await page.getByRole('link', { name: 'What it remembers' }).click();
+  await expect(page).toHaveURL(/\/#features$/);
+  await expect(page.getByRole('heading', { name: 'What MEMORA remembers' })).toBeInViewport();
+  expect(documents).toHaveLength(1);
+});
+
 test('mobile homepage fits the viewport and the main navigation is keyboard reachable', async ({ page }, info) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto(publicSite);
