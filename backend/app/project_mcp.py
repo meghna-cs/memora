@@ -5,21 +5,30 @@ from datetime import timedelta
 from hashlib import sha256
 import hmac
 import json
+import logging
 import re
 from secrets import token_urlsafe
+from typing import Literal
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, HTTPException, Request, Response
-from sqlalchemy import and_, delete, select, text, update
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from sqlalchemy import delete, select, text, update
+from sqlalchemy.exc import SQLAlchemyError
 from starlette.concurrency import run_in_threadpool
 
 from .geniffy import SENSITIVE, mcp_json_messages, mcp_reply, mcp_sse_frames, mcp_sse_messages, reject_sensitive
-from .models import ProjectMcpToken, User, UserSession, WorkspaceMembership, WorkspaceProject, as_utc, utc_now
+from .models import AgentConnection, Input, ProjectMcpToken, User, UserSession, Workspace, WorkspaceProject, as_utc, utc_now
 from .workspaces import lock_workspace
+from .workspace_projects import authorized_project, project_visible
 
 
 GRANT_SECONDS = 8 * 60 * 60
 MAX_REQUEST = 256_000
+logger = logging.getLogger(__name__)
+
+
+class AgentConnectionInput(Input):
+    agent: Literal["codex", "claude", "gemini"]
 
 
 def invalidate_restored_access(connection):
@@ -27,8 +36,9 @@ def invalidate_restored_access(connection):
     if connection.dialect.name == "postgresql":
         connection.execute(text("SET LOCAL lock_timeout = '5s'"))
         connection.execute(text("SET LOCAL search_path = pg_catalog, public, pg_temp"))
-        connection.execute(text("LOCK TABLE public.user_session, public.project_mcp_token IN SHARE ROW EXCLUSIVE MODE"))
+        connection.execute(text("LOCK TABLE public.user_session, public.project_mcp_token, public.agent_connection IN SHARE ROW EXCLUSIVE MODE"))
     tokens = connection.execute(delete(ProjectMcpToken)).rowcount
+    tokens += connection.execute(delete(AgentConnection)).rowcount
     sessions = connection.execute(delete(UserSession)).rowcount
     if (connection.scalar(select(UserSession.token_hash).limit(1)) is not None
             or connection.scalar(select(ProjectMcpToken.id).limit(1)) is not None):
@@ -36,14 +46,13 @@ def invalidate_restored_access(connection):
     return sessions, tokens
 
 
-def initialized(body, media_type, request_id):
+def response_result(body, media_type, request_id):
     if not body or type(request_id) not in (int, str):
-        return False
+        return None
     messages = (mcp_json_messages(body) if media_type == "application/json" else
                 (message for frame in mcp_sse_frames((body,)) for message in mcp_sse_messages(frame)))
     reply = mcp_reply(messages, request_id)
-    result = reply.get("result") if reply else None
-    return isinstance(result, dict) and "protocolVersion" in result
+    return reply.get("result") if reply else None
 
 
 class MCPGrants:
@@ -65,18 +74,57 @@ class MCPGrants:
         return json.loads(urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
 
 
+def token_info(row):
+    def timestamp(value):
+        return int(as_utc(value).timestamp()) if value else None
+
+    return {"id": row.id, "expires_at": timestamp(row.expires_at),
+            "connected_at": timestamp(row.connected_at), "agent": row.agent,
+            "tool_count": row.tool_count, "last_operation_at": timestamp(row.last_operation_at),
+            "revoked_at": timestamp(row.revoked_at)}
+
+
+def agent_directory_router(session, current_user):
+    router = APIRouter(tags=["agent connections"])
+
+    @router.get("/api/agent-connections")
+    def directory(user: User = Depends(current_user), db=Depends(session)):
+        now = utc_now()
+        query = (select(ProjectMcpToken, WorkspaceProject, Workspace.name).select_from(ProjectMcpToken)
+                 .join(UserSession, ProjectMcpToken.session_digest == UserSession.token_hash)
+                 .join(WorkspaceProject, ProjectMcpToken.project_id == WorkspaceProject.id)
+                 .join(Workspace, Workspace.id == WorkspaceProject.workspace_id)
+                 .where(UserSession.user_id == user.id, UserSession.expires_at > now,
+                        ProjectMcpToken.revoked_at.is_(None), ProjectMcpToken.expires_at > now,
+                        WorkspaceProject.archived_at.is_(None), project_visible(user.id))
+                 .order_by(Workspace.name, WorkspaceProject.name, ProjectMcpToken.id))
+        return [{**token_info(token), "workspace_id": project.workspace_id, "workspace_name": workspace_name,
+                 "project_id": project.id, "project_name": project.name}
+                for token, project, workspace_name in db.execute(query)]
+
+    return router
+
+
+async def read_mcp_message(request):
+    if request.query_params or request.headers.get("Content-Type", "").split(";", 1)[0] != "application/json":
+        raise HTTPException(400, "Use a JSON MCP request without query parameters.")
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > MAX_REQUEST:
+            raise HTTPException(413, "The MCP request exceeded its size limit.")
+        body.extend(chunk)
+    try:
+        payload = json.loads(body)
+    except (ValueError, RecursionError):
+        raise HTTPException(400, "Invalid MCP JSON.") from None
+    if not isinstance(payload, dict) or payload.get("jsonrpc") != "2.0":
+        raise HTTPException(400, "Send a single MCP JSON-RPC message.")
+    return payload
+
+
 def project_mcp_router(auth, sessions, providers, settings):
     router = APIRouter(tags=["project MCP"])
     grants = MCPGrants(settings.mcp_signing_key)
-
-    def authorized_project(db, user_id, workspace_id, project_id):
-        project = db.scalar(select(WorkspaceProject).join(
-            WorkspaceMembership, WorkspaceMembership.workspace_id == WorkspaceProject.workspace_id,
-        ).where(WorkspaceMembership.user_id == user_id, WorkspaceProject.workspace_id == workspace_id,
-                WorkspaceProject.id == project_id, WorkspaceProject.archived_at.is_(None)))
-        if project is None:
-            raise HTTPException(404, "Workspace project not found.")
-        return project
 
     def authorize(digest, workspace_id, project_id):
         user = auth.user_for_session(digest)
@@ -88,12 +136,8 @@ def project_mcp_router(auth, sessions, providers, settings):
             UserSession.user_id == user_id, ProjectMcpToken.project_id == project_id,
         )
 
-    def token_info(row):
-        return {"id": row.id, "expires_at": int(as_utc(row.expires_at).timestamp()),
-                "connected_at": int(as_utc(row.connected_at).timestamp()) if row.connected_at else None}
-
     @router.post("/api/workspaces/{workspace_id}/projects/{project_id}/mcp-credential")
-    def credential(workspace_id: UUID, project_id: UUID, request: Request):
+    def credential(workspace_id: UUID, project_id: UUID, request: Request, data: AgentConnectionInput | None = None):
         workspace, project = str(workspace_id), str(project_id)
         digest = auth.session_hash(request)
         user, _ = authorize(digest, workspace, project)
@@ -110,6 +154,7 @@ def project_mcp_router(auth, sessions, providers, settings):
             token = f"memora_mcp_{token_urlsafe(32)}"
             row = ProjectMcpToken(id=str(uuid4()), project_id=project, session_digest=digest,
                                   token_digest=sha256(token.encode()).hexdigest(),
+                                  agent=data.agent if data else None,
                                   expires_at=min(now + timedelta(seconds=GRANT_SECONDS), as_utc(session.expires_at)))
             db.add(row)
             return {**token_info(row), "token": token}
@@ -117,11 +162,14 @@ def project_mcp_router(auth, sessions, providers, settings):
     @router.get("/api/workspaces/{workspace_id}/projects/{project_id}/mcp-credentials")
     def connections(workspace_id: UUID, project_id: UUID, request: Request):
         user, _ = authorize(auth.session_hash(request), str(workspace_id), str(project_id))
+        now = utc_now()
         with sessions() as db:
-            return [token_info(row) for row in db.scalars(tokens_for(user.id, str(project_id)).where(
-                ProjectMcpToken.revoked_at.is_(None), ProjectMcpToken.expires_at > utc_now(),
-                UserSession.expires_at > utc_now(),
-            ).order_by(ProjectMcpToken.expires_at.desc()))]
+            owned = tokens_for(user.id, str(project_id)).where(UserSession.expires_at > now)
+            active = owned.where(ProjectMcpToken.revoked_at.is_(None), ProjectMcpToken.expires_at > now)
+            history = owned.where(ProjectMcpToken.revoked_at.is_not(None) | (ProjectMcpToken.expires_at <= now))
+            order = ProjectMcpToken.expires_at.desc()
+            return [token_info(row) for query in (active.order_by(order), history.order_by(order).limit(100))
+                    for row in db.scalars(query)]
 
     @router.delete("/api/workspaces/{workspace_id}/projects/{project_id}/mcp-credentials/{token_id}", status_code=204)
     def revoke(workspace_id: UUID, project_id: UUID, token_id: UUID, request: Request):
@@ -142,21 +190,16 @@ def project_mcp_router(auth, sessions, providers, settings):
         def check_access():
             with sessions() as db:
                 now = utc_now()
-                row = db.execute(select(WorkspaceProject, WorkspaceMembership.id).select_from(ProjectMcpToken)
+                row = db.execute(select(User.id).select_from(ProjectMcpToken)
                     .join(UserSession, UserSession.token_hash == ProjectMcpToken.session_digest)
                     .join(User, User.id == UserSession.user_id)
                     .join(WorkspaceProject, WorkspaceProject.id == ProjectMcpToken.project_id)
-                    .outerjoin(WorkspaceMembership, and_(WorkspaceMembership.workspace_id == WorkspaceProject.workspace_id,
-                                                       WorkspaceMembership.user_id == User.id))
                     .where(ProjectMcpToken.token_digest == grant_id, ProjectMcpToken.revoked_at.is_(None),
                            ProjectMcpToken.expires_at > now, UserSession.expires_at > now, User.status == "active",
                            WorkspaceProject.id == project, WorkspaceProject.workspace_id == workspace)).one_or_none()
                 if row is None:
                     raise HTTPException(401, "The project MCP credential expired, was revoked, or belongs to another project.")
-                bound, membership = row
-                if membership is None or bound.archived_at is not None:
-                    raise HTTPException(404, "Workspace project not found.")
-                return bound
+                return authorized_project(db, row[0], workspace, project)
 
         headers = {"Accept": "application/json, text/event-stream"}
         if supplied := request.headers.get("Mcp-Session-Id"):
@@ -187,28 +230,35 @@ def project_mcp_router(auth, sessions, providers, settings):
             if not re.fullmatch(r"[\x21-\x7e]{1,128}", upstream_session) or SENSITIVE.search(upstream_session):
                 raise HTTPException(502, "The memory provider returned an invalid MCP session identifier.")
             response_headers["Mcp-Session-Id"] = grants.sign("session", [grant_id, upstream_session])
-        if payload.get("method") == "initialize" and status == 200 and initialized(body, media_type, payload.get("id")):
-            with sessions.begin() as db:
-                db.execute(update(ProjectMcpToken).where(ProjectMcpToken.token_digest == grant_id,
-                                                          ProjectMcpToken.revoked_at.is_(None))
-                           .values(connected_at=utc_now()))
+        if status == 200:
+            result = response_result(body, media_type, payload.get("id"))
+            changes = {}
+            if isinstance(result, dict):
+                if payload.get("method") == "initialize" and isinstance(result.get("protocolVersion"), str):
+                    changes = {"connected_at": utc_now(), "tool_count": None}
+                elif payload.get("method") == "tools/list" and isinstance(result.get("tools"), list):
+                    if (not isinstance(payload.get("params"), dict) or payload["params"].get("cursor") is None) and not result.get("nextCursor"):
+                        changes = {"tool_count": len(result["tools"])}
+                elif payload.get("method") == "tools/call" and result.get("isError", False) is False:
+                    changes = {"last_operation_at": utc_now()}
+            if changes:
+                try:
+                    with sessions.begin() as db:
+                        db.execute(update(ProjectMcpToken).where(ProjectMcpToken.token_digest == grant_id,
+                                                                  ProjectMcpToken.revoked_at.is_(None)).values(**changes))
+                except SQLAlchemyError:
+                    logger.warning("Could not record MCP connection activity.")
         return Response(body, status_code=status, headers=response_headers, media_type=media_type or None)
+
+    @router.get("/api/mcp/{workspace_id}/{project_id}")
+    async def mcp_get(workspace_id: UUID, project_id: UUID):
+        # Streamable HTTP permits a POST-only endpoint. Answer explicitly so
+        # the mounted frontend cannot turn this into a 404.
+        return Response(status_code=405, headers={"Allow": "POST"})
 
     @router.post("/api/mcp/{workspace_id}/{project_id}")
     async def mcp(workspace_id: UUID, project_id: UUID, request: Request):
-        if request.query_params or request.headers.get("Content-Type", "").split(";", 1)[0] != "application/json":
-            raise HTTPException(400, "Use a JSON MCP request without query parameters.")
-        body = bytearray()
-        async for chunk in request.stream():
-            if len(body) + len(chunk) > MAX_REQUEST:
-                raise HTTPException(413, "The MCP request exceeded its size limit.")
-            body.extend(chunk)
-        try:
-            payload = json.loads(body)
-        except (ValueError, RecursionError):
-            raise HTTPException(400, "Invalid MCP JSON.") from None
-        if not isinstance(payload, dict) or payload.get("jsonrpc") != "2.0":
-            raise HTTPException(400, "Send a single MCP JSON-RPC message.")
+        payload = await read_mcp_message(request)
         params = payload.get("params")
         if isinstance(params, dict) and isinstance(params.get("arguments"), dict) and "space" in params["arguments"]:
             raise HTTPException(400, "Use the MCP connection's assigned project space.")

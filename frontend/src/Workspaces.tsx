@@ -1,12 +1,16 @@
-import { useState } from 'react';
-import { ArrowLeft, ArrowUpRight, Layers3, Network, Plus } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { ArrowRight, Layers3, Plus } from 'lucide-react';
 import { Link, NavLink, useMatch, useNavigate, useParams } from 'react-router-dom';
 import { api, date, queries, useApi } from './api';
 import type { DashboardAccount } from './App';
-import { ActionResult, Dialog, Feedback, Heading, Panel, StatusTag, useAction, values } from './components';
-import { dashboardPath, workspaceMembersPath, workspacePath } from './routes';
+import { ActionResult, Dialog, Feedback, Heading, StatusTag, useAction, values } from './components';
+import { workspaceMembersPath, workspacePath, workspaceProjectPath } from './routes';
 import { WorkspaceProjects } from './WorkspaceProjects';
+import type { WorkspaceProjectInfo } from './WorkspaceProjects';
+import { AccountAgentConnections } from './AccountAgentConnections';
 import { WorkspaceMembers } from './WorkspaceMembers';
+import { WorkspaceBreadcrumbs } from './WorkspaceBreadcrumbs';
+import { WorkspaceSidebar } from './WorkspaceSidebar';
 
 interface WorkspaceInfo {
   id: string;
@@ -46,43 +50,60 @@ function WorkspaceNameDialog({ workspace, close, saved }: {
 
 export function Workspaces({ account, demoAccess }: { account: DashboardAccount; demoAccess: boolean }) {
   const { workspaceId, projectId } = useParams();
+  const agentPage = useMatch('/app/agent-connections');
   const membersPage = useMatch('/app/workspaces/:workspaceId/members');
   const navigate = useNavigate();
   const list = useApi<WorkspaceInfo[]>('/workspaces');
   const detail = useApi<WorkspaceInfo>(workspaceId ? `/workspaces/${encodeURIComponent(workspaceId)}` : null);
-  const [dialog, setDialog] = useState<'create' | 'rename'>();
   const selected = detail.data;
+  const projectBase = selected && !membersPage ? `/workspaces/${encodeURIComponent(selected.id)}/projects` : null;
+  const [memoryRevision, setMemoryRevision] = useState(0);
+  const [projectListRevision, setProjectListRevision] = useState(0);
+  const projects = useApi<WorkspaceProjectInfo[]>(projectBase, projectListRevision);
+  const project = useApi<WorkspaceProjectInfo>(projectBase && projectId ? `${projectBase}/${encodeURIComponent(projectId)}` : null, memoryRevision);
+  const setup = project.data?.memory_setup;
+  const listPending = !projectId && Boolean(projects.data?.some(({ memory_setup }) =>
+    memory_setup === 'queued' || memory_setup === 'provisioning' || memory_setup === 'retrying'));
+  useEffect(() => {
+    if (setup !== 'queued' && setup !== 'provisioning' && setup !== 'retrying') return;
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') setMemoryRevision((revision) => revision + 1);
+    }, 10000);
+    return () => window.clearInterval(timer);
+  }, [projectId, setup]);
+  useEffect(() => {
+    if (!listPending) return;
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') setProjectListRevision((revision) => revision + 1);
+    }, 10000);
+    return () => window.clearInterval(timer);
+  }, [projectBase, listPending]);
+  const [dialog, setDialog] = useState<'create' | 'rename'>();
   const canRename = selected?.role === 'owner' || selected?.role === 'admin';
   const openWorkspace = (workspace: WorkspaceInfo) => {
     setDialog(undefined);
     navigate(workspacePath(workspace.id));
   };
+  const projectDenied = project.errorStatus !== undefined && [401, 403, 404].includes(project.errorStatus);
+  const createWorkspace = () => setDialog('create');
 
   return <div className="shell workspace-area">
     <a className="skip-link" href="#workspace-content">Skip to content</a>
-    <aside className="sidebar">
-      <Link className="brand" to={workspacePath()}><span className="brand-icon"><Network size={22} /></span>
-        <div>MEMORA<small>Engineering Memory</small></div></Link>
-      <nav aria-label="Main navigation">
-        <NavLink to={workspacePath()}><Layers3 size={17} />Workspaces</NavLink>
-        {demoAccess && <Link to={dashboardPath()}>Local demo</Link>}
-      </nav>
-    </aside>
+    <WorkspaceSidebar projectRoot={selected && project.data ? workspaceProjectPath(selected.id, project.data.id) : undefined}
+      canManage={canRename} demoAccess={demoAccess} account={account} />
     <div className="workspace">
-      <div className="topbar workspace-controls">
-        <label>Current workspace <select value={list.data?.some((workspace) => workspace.id === workspaceId) ? workspaceId : ''}
-          disabled={!list.data?.length} onChange={(event) => navigate(workspacePath(event.target.value || undefined))}>
-          <option value="">All workspaces</option>
-          {list.data?.map((workspace) => <option key={workspace.id} value={workspace.id}>{workspace.name}</option>)}
-        </select></label>
-        <div className="workspace-account"><small>{account.email}</small>{account.action}</div>
+      <div className="topbar workspace-topbar">
+        {agentPage ? <Link to={workspacePath()}>All workspaces</Link> : <WorkspaceBreadcrumbs nested={Boolean(workspaceId)} workspace={selected} canManage={canRename}
+          project={projectId ? project.data ?? { id: projectId, name: projectDenied ? 'Project unavailable' : 'Project details' } : undefined}
+          workspaces={(list.data ?? []).map((workspace) => ({ ...workspace, annotation: workspace.role }))}
+          projects={(projects.data ?? []).filter((item) => !projectDenied || item.id !== projectId)
+            .map((item) => ({ ...item, annotation: item.archived_at ? 'archived' : undefined }))} />}
       </div>
       <main id="workspace-content" tabIndex={-1}>
         {account.error && <Feedback error={account.error} />}
-        {workspaceId ? <>
+        {agentPage ? <><Feedback {...list} /><AccountAgentConnections workspaces={list.error ? [] : list.data ?? []} /></> : workspaceId ? <>
           {!projectId && <>
-            <Link className="breadcrumb-link" to={workspacePath()}><ArrowLeft size={15} /> All workspaces</Link>
-            <Heading title={selected?.name ?? 'Workspace details'} subtitle={membersPage ? 'Manage the people who can access this workspace.' : 'Projects in this workspace share access with its members.'}
+            <Heading context key={workspaceId} title={selected?.name ?? 'Workspace details'} subtitle={membersPage ? 'Manage the people who can access this workspace.' : 'Projects in this workspace share access with its members.'}
               action={canRename && <button className="button" onClick={() => setDialog('rename')}>Rename workspace</button>} />
           </>}
           <Feedback {...detail} />
@@ -93,23 +114,34 @@ export function Workspaces({ account, demoAccess }: { account: DashboardAccount;
           </nav>}
           {selected && (membersPage ? <WorkspaceMembers key={selected.id} workspaceId={selected.id} role={selected.role} />
             : <WorkspaceProjects key={`${selected.id}/${projectId ?? ''}`} workspaceId={selected.id}
-              workspaceName={selected.name} projectId={projectId} canManage={canRename} />)}
+              projectId={projectId} canManage={canRename} list={projects} detail={project}
+              refreshMemory={() => setMemoryRevision((value) => value + 1)} />)}
           {selected && !projectId && !membersPage && <details className="disclosure workspace-metadata">
             <summary>Workspace information</summary>
             <dl className="kv"><dt>Created</dt><dd>{date(selected.created_at)}</dd><dt>Last updated</dt><dd>{date(selected.updated_at)}</dd></dl>
           </details>}
-        </> : <>
-          <Heading title="Workspaces" subtitle="Organize projects and give your team’s coding agents access to shared engineering memory."
-            action={<button className="button primary" onClick={() => setDialog('create')}><Plus size={16} /> Create workspace</button>} />
-          <Panel title="Your workspaces">
-            <Feedback {...list} empty={list.data?.length === 0 ? 'You do not belong to any workspaces yet.' : undefined} />
-            {!!list.data?.length && <ul className="records">{list.data.map((workspace) => <li key={workspace.id}>
-              <Link to={workspacePath(workspace.id)}><strong>{workspace.name}</strong>
-                <div className="record-meta"><StatusTag value={workspace.role} /><ArrowUpRight size={15} aria-hidden="true" /></div>
+        </> : <section className="workspace-landing" aria-labelledby="workspace-landing-title">
+          <div className="heading context-heading workspace-landing-heading">
+            <div><h1 id="workspace-landing-title">Workspaces</h1><p>Open a workspace to manage its engineering projects and shared memory.</p></div>
+            {list.data?.length !== 0 && <button className="button primary" onClick={createWorkspace}><Plus size={16} /> Create workspace</button>}
+          </div>
+          <Feedback {...list} />
+          {list.data?.length === 0 && <div className="workspace-empty">
+            <div className="workspace-tile-icon"><Layers3 size={22} aria-hidden="true" /></div>
+            <div><h2>Create your first workspace</h2><p>You do not belong to any workspaces yet. Create one to organize projects and invite teammates.</p></div>
+            <button className="button primary" onClick={createWorkspace}><Plus size={16} /> Create workspace</button>
+          </div>}
+          {!!list.data?.length && <ul className="workspace-grid" aria-label="Your workspaces">
+            {list.data.map((workspace) => <li key={workspace.id}>
+              <Link className="workspace-tile" to={workspacePath(workspace.id)}>
+                <div className="workspace-tile-top"><div className="workspace-tile-icon"><Layers3 size={20} aria-hidden="true" /></div>
+                  <StatusTag value={workspace.role} /></div>
+                <h2>{workspace.name}</h2>
+                <span className="workspace-tile-action">Open workspace <ArrowRight size={16} aria-hidden="true" /></span>
               </Link>
-            </li>)}</ul>}
-          </Panel>
-        </>}
+            </li>)}
+          </ul>}
+        </section>}
       </main>
     </div>
     {(dialog === 'create' || (dialog === 'rename' && selected)) && <WorkspaceNameDialog

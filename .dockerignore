@@ -1,5 +1,7 @@
 .env
 .env.*
+**/.env
+**/.env.*
 .mcp.json
 .vscode/mcp.json
 .git
@@ -17,3 +19,17 @@
 **/*.db-*
 **/*.sqlite*
 **/*.log
+**/*.pem
+**/*.key
+**/*.crt
+**/*.cer
+**/*.p12
+**/*.pfx
+**/*.dpapi
+**/*.dump
+**/*.dump.gz
+**/*.sql.gz
+**/*-dump.sql
+**/*-backup.sql
+**/secrets/
+**/backups/

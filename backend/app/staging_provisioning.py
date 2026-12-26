@@ -22,12 +22,15 @@ class StagingApproval:
     host: str
     database: str
     role: str
+    account_binding: str
 
     def allows_job(self, job_id):
         return job_id == self.job_id
 
     def allows_project(self, _db, job, project):
-        return (job.id, project.id, project.workspace_id) == (self.job_id, self.project_id, self.workspace_id)
+        return (job.id, project.id, project.workspace_id, project.provider_account_binding) == (
+            self.job_id, self.project_id, self.workspace_id, self.account_binding,
+        )
 
     @classmethod
     def load(cls, env, job_id, url):
@@ -37,6 +40,7 @@ class StagingApproval:
                 str(UUID(env["MEMORA_STAGING_PROJECT_ID"])), UUID(env["MEMORA_STAGING_DATABASE_ID"]),
                 env["MEMORA_STAGING_DATABASE_HOST"], env["MEMORA_STAGING_DATABASE_NAME"],
                 env["MEMORA_STAGING_DATABASE_ROLE"],
+                str(UUID(env["MEMORA_MANAGED_GENIFFY_BINDING"])),
             )
             target = make_url(url)
         except (KeyError, TypeError, ValueError, ArgumentError):
@@ -75,6 +79,7 @@ class AutomaticApproval:
     database: str
     role: str
     secret_backend: str
+    account_binding: str
 
     @property
     def reference_prefix(self):
@@ -84,12 +89,13 @@ class AutomaticApproval:
     def load(cls, env, url):
         try:
             approval = cls(UUID(env["MEMORA_AUTO_DATABASE_ID"]), env["MEMORA_AUTO_DATABASE_HOST"],
-                           env["MEMORA_AUTO_DATABASE_NAME"], env["MEMORA_AUTO_DATABASE_ROLE"], env["MEMORA_SECRET_STORE"])
+                           env["MEMORA_AUTO_DATABASE_NAME"], env["MEMORA_AUTO_DATABASE_ROLE"],
+                           env["MEMORA_SECRET_STORE"], str(UUID(env["MEMORA_MANAGED_GENIFFY_BINDING"])))
             target = make_url(url)
         except (KeyError, TypeError, ValueError, ArgumentError):
             raise ActivationRejected("Automatic provisioning requires a complete database identity.") from None
         if (env.get("MEMORA_AUTO_PROVISION") != "1" or approval.secret_backend not in {"vault", "postgres-encrypted"}
-                or env.get("PGSERVICE") or env.get("PGHOSTADDR")
+                or any(env.get(name) for name in ("PGSERVICE", "PGHOSTADDR", "PGOPTIONS"))
                 or target.drivername not in {"postgres", "postgresql", "postgresql+psycopg"}
                 or not all((approval.host, approval.database, approval.role))
                 or (target.host, target.database, target.username) != (approval.host, approval.database, approval.role)
@@ -103,7 +109,7 @@ class AutomaticApproval:
         return bool(job_id)
 
     def allows_project(self, db, _job, project):
-        return db.scalar(select(ProjectCredential.id).where(
+        return project.provider_account_binding == self.account_binding and db.scalar(select(ProjectCredential.id).where(
             ProjectCredential.project_id == project.id, ProjectCredential.status == "active",
             ~ProjectCredential.secret_ref.startswith(self.reference_prefix),
         )) is None
@@ -124,3 +130,33 @@ class AutomaticApproval:
             self.database, self.role, self.role, f"memora:auto:{self.database_id}", False,
         ):
             raise ActivationRejected("The connected database is not approved for automatic provisioning.")
+
+
+@dataclass(frozen=True)
+class LocalQueueApproval(AutomaticApproval):
+    @classmethod
+    def load(cls, env, url):
+        try:
+            approval = cls(UUID(env["MEMORA_STAGING_DATABASE_ID"]), env["MEMORA_STAGING_DATABASE_HOST"],
+                           env["MEMORA_STAGING_DATABASE_NAME"], env["MEMORA_STAGING_DATABASE_ROLE"],
+                           env["MEMORA_SECRET_STORE"], str(UUID(env["MEMORA_MANAGED_GENIFFY_BINDING"])))
+            target = make_url(url)
+        except (KeyError, TypeError, ValueError, ArgumentError):
+            raise ActivationRejected("Local provisioning requires the complete disposable database identity.") from None
+        if (env.get("MEMORA_LOCAL_AUTO_PROVISION") != "1" or approval.secret_backend != "postgres-encrypted"
+                or any(env.get(name) for name in ("PGSERVICE", "PGHOSTADDR", "PGOPTIONS"))
+                or (approval.host, approval.database, approval.role) != (
+                    "memora-smoke-pg", "memora_smoke", "memora_rollback_web")
+                or (target.host, target.database, target.username) != (approval.host, approval.database, approval.role)
+                or target.drivername not in {"postgres", "postgresql", "postgresql+psycopg"}
+                or target.port not in {None, 5432} or target.password is not None
+                or dict(target.query) != {"sslmode": "verify-full", "sslrootcert": "/worker-tls/ca.crt",
+                                          "sslcert": "/worker-tls/client.crt", "sslkey": "/worker-tls/client.key"}):
+            raise ActivationRejected("Local provisioning requires the certificate-authenticated disposable Docker database.")
+        return approval
+
+    def verify_connection(self, connection):
+        StagingApproval("", "", "", self.database_id, self.host, self.database,
+                        self.role, self.account_binding).verify_connection(connection)
+        if connection.connection.driver_connection.pgconn.ssl_in_use is not True:
+            raise ActivationRejected("The local worker requires verified client TLS.")

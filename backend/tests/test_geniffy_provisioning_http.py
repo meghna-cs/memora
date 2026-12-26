@@ -8,7 +8,7 @@ from pydantic import SecretStr
 from sqlalchemy.orm import Session
 
 from backend.app.geniffy_provisioning import GeniffyProvisioning, expiry
-from backend.app.models import utc_now
+from backend.app.models import WorkspaceProject, utc_now
 from backend.app.project_provisioning import ProviderFailure, enqueue_rotation
 from backend.app.provider_secrets import SecretStoreError
 from backend.app.provisioning_worker import ProvisioningWorker
@@ -27,11 +27,13 @@ class MockHTTP:
     def __init__(self):
         self.provider_calls = []
         self.vault_calls = []
-        self.spaces = set()
+        self.spaces = {}
         self.keys = {}
         self.secrets = {}
         self.issued = 0
         self.lose_issuance = False
+        self.lose_bootstrap = False
+        self.expiry_override = None
         self.revoke_status = 200
         self.force_scope = None
         self.health_status = 200
@@ -49,12 +51,21 @@ class MockHTTP:
         def reply(status, data):
             return httpx.Response(status, json=data, headers={"X-Request-ID": f"req-{len(self.provider_calls)}"})
 
+        if (method, path) == ("GET", "/v1/timezone"):
+            assert auth == OPERATOR.get_secret_value()
+            return reply(200, {"space": space})
+        if (method, path) == ("GET", "/v1/files"):
+            assert auth == OPERATOR.get_secret_value() and request.url.params["prefix"] == "/"
+            return reply(200, {"files": [], "total": 0})
         if (method, path) == ("POST", "/v1/memories"):
             assert auth == OPERATOR.get_secret_value()
             body = json.loads(request.content)
             assert body["external_id"].startswith("memora-bootstrap-")
             assert body["labels"] == {"memora_app": "provisioning"}
-            self.spaces.add(space)
+            self.spaces[space] = {**body, "id": "source-fixture"}
+            if self.lose_bootstrap:
+                self.lose_bootstrap = False
+                raise httpx.ReadTimeout("simulated bootstrap response loss", request=request)
             return reply(201, {"source": {"id": "source-fixture"}})
         if (method, path) == ("POST", "/v1/keys"):
             assert auth == OPERATOR.get_secret_value() and space in self.spaces
@@ -62,6 +73,8 @@ class MockHTTP:
             assert body["space"] == space
             self.issued += 1
             metadata = {"id": self.issued, "name": body["name"], "space": space, "expires_at": body.get("expires_at")}
+            if self.expiry_override == "missing":
+                metadata.pop("expires_at")
             self.keys[self.issued] = metadata
             if self.lose_issuance:
                 self.lose_issuance = False
@@ -74,8 +87,19 @@ class MockHTTP:
             assert auth.startswith(KEY)
             return reply(200, {"limited": True, "space": self.force_scope or space})
         if (method, path) == ("GET", "/v1/sources"):
-            assert auth.startswith(KEY) and dict(request.url.params) == {"limit": "1"}
-            return reply(self.health_status, {"sources": [], "total": 0})
+            if auth.startswith(KEY):
+                key = self.keys[int(auth.removeprefix(KEY))]
+                if key["space"] != space:
+                    return reply(403, {"error": {"code": "out_of_scope"}})
+                assert "external_id" in request.url.params
+                status = self.health_status
+            else:
+                assert auth == OPERATOR.get_secret_value()
+                status = 200
+            source = self.spaces.get(space)
+            marker = request.url.params.get("external_id")
+            sources = [source] if source and (marker is None or source["external_id"] == marker) else []
+            return reply(status, {"sources": sources, "total": len(sources)})
         if method == "DELETE" and path.startswith("/v1/keys/"):
             assert auth == OPERATOR.get_secret_value()
             key_id = int(path.rsplit("/", 1)[1])
@@ -144,7 +168,7 @@ def test_success_and_rotation_resume_vault_cleanup(setup, worker, caplog):
     steps(start(), 3, job_for(engine, project).id)
     first = credentials(engine, project)[0]
     assert first.status == "active" and first.requested_expiry == first.confirmed_expiry
-    assert job_for(engine, project).provider_request_id == "req-2"
+    assert job_for(engine, project).provider_request_id == "req-7"
     assert store.get(first.secret_ref).get_secret_value() == f"{KEY}1"
     assert client.get(f"/api/workspaces/{workspace}/projects/{project}").json()["provider_status"] == "pending_provisioning"
     with Session(engine) as db:
@@ -189,6 +213,62 @@ def test_lost_issuance_response_reconciles_after_restart(setup, worker):
     clock[0] += timedelta(seconds=10)
     steps(start(), 2, job_for(engine, project).id)
     assert mock.issued == 2 and job_for(engine, project).status == "ready"
+
+
+def test_lost_bootstrap_reuses_exact_marker_and_restricted_read_is_scoped(setup, worker):
+    _, engine, *_, project = setup
+    start, mock, store, clock = worker
+    mock.lose_bootstrap = True
+    job_id = job_for(engine, project).id
+    steps(start(), 1, job_id)
+    assert job_for(engine, project).status == "retryable_failure"
+    clock[0] += timedelta(seconds=10)
+    steps(start(), 3, job_id)
+    assert [call[:2] for call in mock.provider_calls].count(("POST", "/v1/memories")) == 1
+    active = credentials(engine, project)[0]
+    assert active.status == "active"
+    with pytest.raises(ProviderFailure):
+        start().provider.check_health(f"memora-wp-{uuid4().hex}", store.get(active.secret_ref))
+    assert mock.issued == 1
+
+
+def test_managed_candidate_missing_provider_expiry_never_activates(setup, worker):
+    _, engine, *_, project = setup
+    with Session(engine) as db, db.begin():
+        db.get(WorkspaceProject, project).provider_account_binding = str(uuid4())
+    start, mock, _, _ = worker
+    mock.expiry_override = "missing"
+    job_id = job_for(engine, project).id
+    steps(start(), 3, job_id)
+    assert job_for(engine, project).last_error_code == "expiry_mismatch"
+    assert job_for(engine, project).status == "operator_review"
+    assert credentials(engine, project)[0].status == "candidate"
+
+
+@pytest.mark.parametrize("limited, list_status, allowed", [(False, 200, True), (True, 200, False), (False, 403, False)])
+def test_master_account_permission_probe_is_read_only(limited, list_status, allowed):
+    probe = f"memora-control-{uuid4().hex}"
+    calls = []
+
+    def send(request):
+        assert request.method == "GET" and request.headers["Authorization"] == f"Bearer {OPERATOR.get_secret_value()}"
+        calls.append(request.url.path)
+        if request.url.path == "/v1/me":
+            assert "X-Geniffy-Space" not in request.headers
+            return httpx.Response(200, json={"limited": limited})
+        assert request.url.path == "/v1/keys" and request.headers["X-Geniffy-Space"] == probe
+        return httpx.Response(list_status, json={"keys": []})
+
+    provider = GeniffyProvisioning(OPERATOR, transport=httpx.MockTransport(send))
+    try:
+        if allowed:
+            provider.verify_account(probe)
+        else:
+            with pytest.raises(ProviderFailure):
+                provider.verify_account(probe)
+        assert calls == (["/v1/me"] if limited else ["/v1/me", "/v1/keys"])
+    finally:
+        provider.close()
 
 
 @pytest.mark.parametrize("fault", ["wrong_space", "expired", "revocation"])

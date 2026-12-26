@@ -1,7 +1,23 @@
 # Run from a Windows Docker Desktop workstation with both images cached locally.
-param([switch]$RenderProbe, [switch]$ProjectMemoryRollback)
+param(
+    [switch]$RenderProbe,
+    [switch]$ProjectMemoryRollback,
+    [switch]$ServeLocal,
+    [switch]$UseLocalMemorySettings,
+    [string]$Image,
+    [string]$ExpectedRevision,
+    [string]$StartingRevision
+)
 
 $ErrorActionPreference = 'Stop'
+if (($ServeLocal -and ($RenderProbe -or $ProjectMemoryRollback)) -or
+    ($UseLocalMemorySettings -and -not $ServeLocal) -or
+    ($ProjectMemoryRollback -and ($RenderProbe -or $Image))) {
+    throw 'Choose one smoke or local serving mode. Local memory settings require -ServeLocal.'
+}
+if ($ServeLocal -and (-not $Image -or -not $ExpectedRevision)) {
+    throw 'Local serving requires an explicit cached -Image and -ExpectedRevision.'
+}
 $run = 'memora-tls-smoke-' + [guid]::NewGuid().ToString('N').Substring(0, 10)
 $network = "$run-net"
 $tls = "$run-tls"
@@ -15,7 +31,16 @@ $environment = @('-e', 'MEMORA_LOAD_DOTENV=0', '-e', 'MEMORA_PROFILE=service',
     '-e', 'MEMORA_WEB_DIST=/app/web', '-e', 'FRONTEND_ORIGIN=https://127.0.0.1:8443',
     '-e', "DATABASE_URL=$dsn")
 $webEnvironment = $environment
-$image = if ($ProjectMemoryRollback) { 'memora-rollback-0008-local' } else { 'memora-pilot' }
+if (-not $Image) { $Image = if ($ProjectMemoryRollback) {
+    'memora-rollback-0008-local'
+} elseif ($RenderProbe) {
+    'memora-pilot:5eb95e9'
+} else {
+    'memora-pilot'
+} }
+if ($RenderProbe -and -not $ExpectedRevision) {
+    $ExpectedRevision = '0008_project_memory_access'
+}
 if ($RenderProbe -or $ProjectMemoryRollback) {
     $webEnvironment = $environment -replace 'FRONTEND_ORIGIN=https://127.0.0.1:8443', 'FRONTEND_ORIGIN=https://memora-smoke.test'
 }
@@ -29,10 +54,52 @@ function Invoke-SmokeDocker {
     if ($LASTEXITCODE -ne 0) { throw "Local Docker smoke command failed (exit $LASTEXITCODE)." }
 }
 
+$localSettings = @()
+if ($ServeLocal) {
+    $localSettings = @('-e', 'MEMORA_WORKSPACE_MEMORY_STORE=render-env')
+    if ($UseLocalMemorySettings) {
+        $path = Join-Path (Split-Path -Parent $PSScriptRoot) '.env.local'
+        $file = Get-Item -LiteralPath $path -Force
+        if ($file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw 'Local memory settings must be a regular .env.local file.'
+        }
+        $seen = @{}
+        foreach ($line in [IO.File]::ReadLines($file.FullName)) {
+            if ($line -match '^\s*(#.*)?$') { continue }
+            if ($line -cnotmatch '^(MEMORA_WORKSPACE_MEMORY_STORE|MEMORA_PROJECT_STORE_KEY|MEMORA_MCP_SIGNING_KEY|MEMORA_PROJECT_KEY_[0-9A-F]{32})=([a-zA-Z0-9_=-]*)$') {
+                throw 'Unexpected setting or value format in .env.local. Use only plain local memory assignments.'
+            }
+            $name = $Matches[1]
+            if ($seen.ContainsKey($name)) { throw 'Duplicate setting in .env.local.' }
+            $seen[$name] = $Matches[2]
+            if ($name -clike 'MEMORA_PROJECT_KEY_*' -and
+                $seen[$name] -cnotmatch '^gnf_live_[A-Za-z0-9_-]{1,240}$') {
+                throw 'Replace or comment out the local project credential placeholder.'
+            }
+        }
+        if ($seen['MEMORA_WORKSPACE_MEMORY_STORE'] -cnotin @('render-env', 'postgres-encrypted')) {
+            throw 'Select render-env or postgres-encrypted in .env.local.'
+        }
+        if ($seen['MEMORA_WORKSPACE_MEMORY_STORE'] -eq 'postgres-encrypted' -and
+            $seen['MEMORA_PROJECT_STORE_KEY'] -cnotmatch '^[A-Za-z0-9_-]{43}=?$') {
+            throw 'Configure a dedicated local project-store key before enabling encrypted storage.'
+        }
+        if ($seen['MEMORA_MCP_SIGNING_KEY'] -and
+            $seen['MEMORA_MCP_SIGNING_KEY'] -cnotmatch '^[A-Za-z0-9_-]{43,128}$') {
+            throw 'Configure a dedicated local MCP signing key or leave that setting blank.'
+        }
+        $localSettings = @('--env-file', $file.FullName)
+    }
+}
+
 $createdNetwork = $createdVolume = $createdPg = $createdWeb = $false
 try {
-    Invoke-SmokeDocker image inspect --format '{{.Id}}' postgres:16 $image
-    Invoke-SmokeDocker network create --internal $network | Out-Null
+    Invoke-SmokeDocker image inspect --format '{{.Id}}' postgres:16 $Image
+    if ($ServeLocal) {
+        Invoke-SmokeDocker network create $network | Out-Null
+    } else {
+        Invoke-SmokeDocker network create --internal $network | Out-Null
+    }
     $createdNetwork = $true
     Invoke-SmokeDocker volume create $tls | Out-Null
     $createdVolume = $true
@@ -81,9 +148,21 @@ chown 10001 "$t/web.key" "$t/client.key" "$t/rollback-web.key"
     }
     if (-not $dbReady) { throw 'Disposable PostgreSQL did not become ready.' }
 
+    if ($StartingRevision) {
+        Invoke-SmokeDocker run --rm --pull=never --network $network --mount "$mount,readonly" @environment $Image python -m alembic upgrade $StartingRevision
+        $baseline = Invoke-SmokeDocker run --rm --pull=never --network $network --mount "$mount,readonly" @environment $Image python -m alembic current
+        Write-Output $baseline
+        if ($baseline -notcontains $StartingRevision -and $baseline -notcontains "$StartingRevision (head)") {
+            throw "Disposable PostgreSQL did not reach the requested starting revision $StartingRevision."
+        }
+    }
     # A connection with the temporary client certificate must be encrypted.
     Invoke-SmokeDocker run --rm --pull=never --network $network --mount "$mount,readonly" @environment $image python -m alembic upgrade head
-    Invoke-SmokeDocker run --rm --pull=never --network $network --mount "$mount,readonly" @environment $image python -m alembic current
+    $revision = Invoke-SmokeDocker run --rm --pull=never --network $network --mount "$mount,readonly" @environment $image python -m alembic current
+    Write-Output $revision
+    if ($ExpectedRevision -and $revision -notcontains "$ExpectedRevision (head)") {
+        throw "Disposable PostgreSQL did not reach $ExpectedRevision using $Image."
+    }
     if ($ProjectMemoryRollback) {
         @'
 CREATE ROLE memora_rollback_web LOGIN;
@@ -93,21 +172,29 @@ GRANT SELECT ON public.alembic_version, public.project_credential, public.projec
 GRANT SELECT, INSERT, UPDATE, DELETE ON public.app_user, public.user_session, public.workspace,
     public.workspace_membership, public.workspace_invitation, public.workspace_project, public.provisioning_job
     TO memora_rollback_web;
+DO $$
+BEGIN
+  IF to_regclass('public.agent_connection') IS NOT NULL THEN
+    GRANT SELECT, INSERT ON public.agent_connection TO memora_rollback_web;
+    GRANT UPDATE (revoked_at, connected_at, tool_count, last_operation_at) ON public.agent_connection TO memora_rollback_web;
+    GRANT SELECT, INSERT, DELETE ON public.agent_project_grant TO memora_rollback_web;
+  END IF;
+END $$;
 GRANT SELECT, INSERT ON public.project_mcp_token TO memora_rollback_web;
-GRANT UPDATE (revoked_at, connected_at) ON public.project_mcp_token TO memora_rollback_web;
+GRANT UPDATE (revoked_at, connected_at, tool_count, last_operation_at) ON public.project_mcp_token TO memora_rollback_web;
 '@ | docker @dockerArgs exec -i $pg psql -X -q -v ON_ERROR_STOP=1 -U memora_smoke -d memora_smoke
         if ($LASTEXITCODE -ne 0) { throw 'Disposable runtime grants failed.' }
         Invoke-SmokeDocker run -d --pull=never --name $web --network $network --mount "$mount,readonly" `
             @webEnvironment -e 'PORT=10000' -e 'MEMORA_SMOKE_RENDER_PROBE=1' `
             -e 'MEMORA_WORKSPACE_MEMORY_STORE=postgres-encrypted' $image | Out-Null
     } elseif ($RenderProbe) {
-        $appSource = Join-Path (Split-Path -Parent $PSScriptRoot) 'backend/app'
         Invoke-SmokeDocker run -d --pull=never --name $web --network $network --mount "$mount,readonly" `
-            --mount "type=bind,source=$appSource,target=/app/backend/app,readonly" `
-            @webEnvironment -e 'PORT=10000' -e 'MEMORA_SMOKE_RENDER_PROBE=1' memora-pilot | Out-Null
+            @webEnvironment -e 'PORT=10000' -e 'MEMORA_SMOKE_RENDER_PROBE=1' $image | Out-Null
     } else {
+        $listen = if ($ServeLocal) { '0.0.0.0' } else { '127.0.0.1' }
+        $publish = if ($ServeLocal) { @('-p', '127.0.0.1:8443:8443') } else { @() }
         Invoke-SmokeDocker run -d --pull=never --name $web --network $network --mount "$mount,readonly" @environment `
-            memora-pilot uvicorn backend.app.main:app --host 127.0.0.1 --port 8443 `
+            @localSettings @publish $Image uvicorn backend.app.main:app --host $listen --port 8443 `
             --ssl-certfile /smoke-tls/web.crt --ssl-keyfile /smoke-tls/web.key --no-access-log | Out-Null
     }
     $createdWeb = $true
@@ -162,6 +249,14 @@ else:
         Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'verify-project-memory-rollback.py') |
             docker @dockerArgs exec -i -e "MEMORA_ROLLBACK_FIXTURE_OWNER_DSN=$dsn" $web python -B -
         if ($LASTEXITCODE -ne 0) { throw 'Project Memory rollback verification failed.' }
+    }
+    if ($ServeLocal) {
+        $caFile = Join-Path ([IO.Path]::GetTempPath()) "$run-ca.crt"
+        Invoke-SmokeDocker cp "${web}:/smoke-tls/ca.crt" $caFile
+        Write-Host 'Local MEMORA is running at https://127.0.0.1:8443.'
+        Write-Host "Disposable public CA: $caFile"
+        Write-Host 'Keep this terminal open. Press Enter to close the local app and discard this session database.'
+        $null = Read-Host
     }
 } finally {
     if ($createdWeb) { docker @dockerArgs rm -f $web | Out-Null }

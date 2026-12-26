@@ -14,7 +14,7 @@ ORIGIN = "https://api.geniffy.com"
 MCP_RESPONSE_LIMIT = 2_000_000
 SECRET = re.compile(r"gnf_live_[A-Za-z0-9_-]+", re.IGNORECASE)
 SENSITIVE = re.compile(
-    r"(?:gnf_live_|memora_mcp_)[\w-]+|(?:\bbearer\s+)[\w.~/+\-=]{8,}|"
+    r"memora_account_[a-f0-9-]{36}\.[a-f0-9]{64}|(?:gnf_live_|memora_mcp_)[\w-]+|(?:\bbearer\s+)[\w.~/+\-=]{8,}|"
     r"\b(?:api[_-]?key|password|secret|access[_-]?token)\s*[:=]\s*[\"']?[^\s\"',;]{8,}|"
     r"\b(?:ghp_|github_pat_|sk-(?:proj-)?|AKIA)[A-Za-z0-9_-]{12,}",
     re.IGNORECASE,
@@ -170,6 +170,9 @@ class Geniffy:
                 return response.status_code, response.headers, b"".join(chunks)
         except httpx.RequestError:
             raise HTTPException(503, "The project memory provider could not be reached.") from None
+
+    def cached(self, key, ttl, builder):
+        return self.reads.get(key, ttl, builder)
 
     def read(self, path, *, params=None, ttl=15, authorize=None):
         if authorize is not None:

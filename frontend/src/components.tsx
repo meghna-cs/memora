@@ -4,7 +4,7 @@ import { AlertTriangle, ArrowUpRight, CheckCircle2, Database, RefreshCw, X } fro
 import { Link } from 'react-router-dom';
 import { date, label } from './api';
 import type { NativeItem, RecordItem } from './api';
-import { dashboardPath } from './routes';
+import { useProjectPath } from './routes';
 
 export function Panel({ title, children, action, description }: { title: string; children: ReactNode; action?: ReactNode; description?: string }) {
   return <section className="panel"><header className="panel-head"><div><h2>{title}</h2>
@@ -12,8 +12,8 @@ export function Panel({ title, children, action, description }: { title: string;
   </div>{action}</header>{children}</section>;
 }
 
-export function Heading({ title, subtitle, action }: { title: string; subtitle: string; action?: ReactNode }) {
-  return <div className="heading"><div><h1>{title}</h1><p>{subtitle}</p></div>{action}</div>;
+export function Heading({ title, subtitle, action, context = false }: { title: string; subtitle: string; action?: ReactNode; context?: boolean }) {
+  return <div className={context ? 'heading context-heading' : 'heading'}><div><h1>{title}</h1><p>{subtitle}</p></div>{action}</div>;
 }
 
 export function Feedback({ loading, refreshing, data, error, empty }: {
@@ -30,14 +30,22 @@ export function Feedback({ loading, refreshing, data, error, empty }: {
   return null;
 }
 
-export function Dialog({ title, close, children }: { title: string; close: () => void; children: ReactNode }) {
+export function Dialog({ title, close, children, backdrop = false, wide = false }: { title: string; close: () => void; children: ReactNode; backdrop?: boolean; wide?: boolean }) {
   const ref = useRef<HTMLDialogElement>(null);
   useEffect(() => {
     const node = ref.current;
     node?.showModal();
     return () => node?.close();
   }, []);
-  return <dialog ref={ref} className="dialog" aria-label={title} onCancel={(event) => { event.preventDefault(); close(); }}>
+  const outside = (event: React.PointerEvent<HTMLDialogElement>) => {
+    const rect = event.currentTarget.getBoundingClientRect();
+    return event.target === event.currentTarget && (event.clientX < rect.left || event.clientX > rect.right ||
+      event.clientY < rect.top || event.clientY > rect.bottom);
+  };
+  const pressedOutside = useRef(false);
+  return <dialog ref={ref} className={wide ? "dialog connection-dialog" : "dialog"}
+    onPointerDown={(event) => { pressedOutside.current = outside(event); }}
+    onPointerUp={(event) => { if (backdrop && pressedOutside.current && outside(event)) close(); }} aria-label={title} onCancel={(event) => { event.preventDefault(); close(); }}>
     <header className="panel-head"><h2>{title}</h2><button type="button" aria-label="Close dialog" className="icon-button" onClick={close}><X size={19} /></button></header>
     {children}
   </dialog>;
@@ -50,11 +58,17 @@ export function StatusTag({ value }: { value?: string }) {
   return <span className={`tag ${tone}`}>{label(value)}</span>;
 }
 
+const recordTones: Partial<Record<RecordItem['type'], string>> = {
+  DECISION: 'decision', ARCHITECTURE: 'decision', FAILED_APPROACH: 'amber', VERIFIED_FIX: 'mint',
+  BUG: 'red', INCIDENT: 'red', HANDOFF: 'handoff',
+};
+
 export function RecordList({ items }: { items: RecordItem[] }) {
+  const projectPath = useProjectPath();
   if (!items.length) return <Feedback empty="No engineering records match this view." />;
-  return <ul className="records">{items.map((item) =>
-    <li key={item.id}><Link to={dashboardPath(`/memory/${item.id}`)}><div>
-      <span className={`tag ${item.type === 'FAILED_APPROACH' ? 'amber' : item.type === 'VERIFIED_FIX' ? 'mint' : ''}`}>{label(item.type)}</span>
+  return <ul className="records engineering-records">{items.map((item) =>
+    <li key={item.id}><Link to={projectPath(`/memory/${item.id}`)}><div>
+      <span className={`tag ${recordTones[item.type] ?? ''}`}>{label(item.type)}</span>
       <strong>{item.title}</strong>{(item.handoff || item.summary) && <span className="muted">{item.handoff ? label(item.handoff.status) : item.summary}</span>}
     </div><div className="record-meta"><span>{item.source_agent}</span><time>{date(item.created_at)}</time>
       <StatusTag value={item.handoff?.status || item.learning_status} />
@@ -64,15 +78,19 @@ export function RecordList({ items }: { items: RecordItem[] }) {
 }
 
 export function NativeList({ items, empty, factLinks = false }: { items: NativeItem[]; empty: string; factLinks?: boolean }) {
+  const projectPath = useProjectPath();
   if (!items.length) return <Feedback empty={empty} />;
   return <ul className="records">{items.map((item, index) => {
-    const heading = item.title || item.subject || item.statement || item.text || item.line || item.summary || item.tool || `Geniffy item ${item.id ?? index + 1}`;
+    const text = item.text || item.passage;
+    const heading = item.title || item.subject || item.statement || text || item.line || item.summary || item.tool || `Geniffy item ${item.id ?? index + 1}`;
     const factId = String(item.id ?? '');
-    return <li key={factId || index} className="native-row">
-      {factLinks && /^\d+$/.test(factId) ? <Link to={dashboardPath(`/facts/${factId}`)}><strong>{heading}</strong><ArrowUpRight size={15} /></Link> : <strong>{heading}</strong>}
-      {item.text && item.text !== heading && <p>{item.text}</p>}
+    return <li key={`${factId}-${index}`} className="native-row memory-result">
+      <div className="memory-result-heading">
+        {factLinks && /^\d+$/.test(factId) ? <Link to={projectPath(`/facts/${factId}`)}><strong>{heading}</strong><ArrowUpRight size={15} /></Link> : <strong>{heading}</strong>}
+        {(item.kind || item.status) && <StatusTag value={item.status || item.kind} />}
+      </div>
+      {text && text !== heading && <p>{text}</p>}
       {item.card && <pre className="output">{item.card}</pre>}
-      {(item.kind || item.status) && <span className="tag">{label(item.status || item.kind)}</span>}
       {(item.created_at || item.learned_at) && <small>{date(item.created_at || item.learned_at)}</small>}
     </li>;
   })}</ul>;

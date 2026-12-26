@@ -14,7 +14,7 @@ from backend.app import config
 from backend.app.config import Settings
 from backend.app.database import create_database_engine
 from backend.app.main import create_app
-from backend.app.models import ProvisioningJob, WorkspaceMembership, WorkspaceProject, utc_now
+from backend.app.models import ProvisioningJob, WorkspaceMembership, WorkspaceProject, WorkspaceProjectGrant, utc_now
 from test_workspaces import create_workspace, login
 
 
@@ -43,8 +43,8 @@ def test_hackathon_configuration_refuses_other_databases_and_dotenv(tmp_path, mo
 
 
 class OfflineMemory:
-    def __init__(self, first, second):
-        self.names = {project: f"memora-wp-{project.hex}" for project in (first, second)}
+    def __init__(self, *projects):
+        self.names = {project: f"memora-wp-{project.hex}" for project in projects}
         self.keys = {project: SecretStr(f"gnf_live_fixture_{index}") for index, project in enumerate(self.names)}
         self.bound = {f"Bearer {self.keys[project].get_secret_value()}": space for project, space in self.names.items()}
         self.records = {space: {} for space in self.names.values()}
@@ -79,7 +79,9 @@ class OfflineMemory:
             ]})
         if path == "/v1/memories" and request.method == "POST":
             data = json.loads(request.content)
-            row = stored[data["external_id"]] = {**data, "id": f"source-{len(stored) + 1}", "status": "reading"}
+            previous = stored.get(data["external_id"])
+            identifier = previous["id"] if previous else f"source-{len(stored) + 1}"
+            row = stored[data["external_id"]] = {**data, "id": identifier, "status": "reading"}
             return httpx.Response(201, json={"source": {"id": row["id"], "status": row["status"]}})
         pytest.fail(f"Unexpected offline provider path: {path}")
 
@@ -159,7 +161,10 @@ def test_denied_after_warm_cache_removal_and_archival(hackathon):
     assert_denied(client, first, 404)
     assert not offline.calls
     with Session(engine) as db:
-        db.add(WorkspaceMembership(id=str(uuid4()), workspace_id=workspace, user_id=member, role="member"))
+        membership = WorkspaceMembership(id=str(uuid4()), workspace_id=workspace, user_id=member, role="member")
+        db.add(membership)
+        db.flush()
+        db.add(WorkspaceProjectGrant(project_id=first.rsplit("/", 1)[1], membership_id=membership.id))
         db.commit()
     assert client.get(f"{first}/memories").status_code == 200
     count = len(offline.calls)

@@ -74,6 +74,10 @@ class Settings(BaseModel):
     key: SecretStr = SecretStr("")
     space: str = Field(default=DEMO_SPACE, pattern=SPACE_PATTERN)
     database_url: str = Field(default=f"sqlite:///{(ROOT / 'memora.db').as_posix()}", repr=False)
+    signup_key: SecretStr = SecretStr("")
+    max_projects_per_account: int = Field(default=3, ge=1)
+    max_projects_total: int = Field(default=50, ge=1)
+    project_creation_enabled: bool = True
     frontend_origin: str = "http://localhost:5173"
     key_expires_on: date | None = None
     demo_owner_id: UUID | None = None
@@ -84,6 +88,7 @@ class Settings(BaseModel):
     hackathon_demo: bool = False
     hackathon_project_keys: dict[UUID, SecretStr] = Field(default_factory=dict, repr=False, exclude=True)
     workspace_memory_store: Literal["", "render-env", "vault", "postgres-encrypted"] = ""
+    managed_geniffy_binding: UUID | None = None
     mcp_signing_key: SecretStr = SecretStr("")
     project_store_key: SecretStr = SecretStr("")
     vault_address: str = ""
@@ -125,6 +130,8 @@ class Settings(BaseModel):
 
     @model_validator(mode="after")
     def validate_hosted_service(self):
+        if self.managed_geniffy_binding is not None and self.workspace_memory_store != "postgres-encrypted":
+            raise ValueError("Managed Geniffy enrollment requires hosted PostgreSQL encrypted project storage.")
         if self.workspace_memory_store and (self.web_dist is None or self.hackathon_demo):
             raise ValueError("Render workspace memory requires the hosted service configuration.")
         if self.mcp_signing_key.get_secret_value() and (not self.workspace_memory_store or
@@ -164,6 +171,14 @@ class Settings(BaseModel):
             raise ValueError("FRONTEND_ORIGIN must use HTTPS outside loopback.")
         return value
 
+    @field_validator("signup_key")
+    @classmethod
+    def validate_signup_key(cls, value):
+        key = value.get_secret_value()
+        if key and not re.fullmatch(r"[A-Za-z0-9_-]{43,128}", key):
+            raise ValueError("Use a dedicated random base64url signup key.")
+        return value
+
     @classmethod
     def load(cls):
         hackathon = os.environ.get("MEMORA_HACKATHON_DEMO") == "1"
@@ -174,6 +189,8 @@ class Settings(BaseModel):
         if raw_keys is not None and not hackathon:
             raise ValueError("Hackathon keys require the isolated hackathon mode.")
         file_values = {} if os.environ.get("MEMORA_LOAD_DOTENV") == "0" else dotenv_values(ROOT / ".env")
+        if {"GENIFFY_MASTER_API_KEY", "MEMORA_GENIFFY_OPERATOR_KEY"} & file_values.keys():
+            raise ValueError("Worker provisioning credentials must not be present in web dotenv configuration.")
         env = {**file_values, **os.environ}
         defaults = cls()
         return cls(
@@ -181,6 +198,10 @@ class Settings(BaseModel):
             key=env.get("GENIFFY_API_KEY") or "",
             space=env.get("GENIFFY_SPACE_ID", defaults.space),
             database_url=env.get("DATABASE_URL", defaults.database_url),
+            signup_key=env.get("MEMORA_SIGNUP_KEY", ""),
+            max_projects_per_account=env.get("MEMORA_MAX_PROJECTS_PER_ACCOUNT", defaults.max_projects_per_account),
+            max_projects_total=env.get("MEMORA_MAX_PROJECTS_TOTAL", defaults.max_projects_total),
+            project_creation_enabled=env.get("MEMORA_PROJECT_CREATION_ENABLED", defaults.project_creation_enabled),
             frontend_origin=env.get("FRONTEND_ORIGIN", defaults.frontend_origin),
             key_expires_on=env.get("MEMORA_KEY_EXPIRES_ON") or None,
             demo_owner_id=env.get("MEMORA_DEMO_OWNER_ID") or None,
@@ -191,6 +212,7 @@ class Settings(BaseModel):
             hackathon_demo=hackathon,
             hackathon_project_keys=load_hackathon_keys(raw_keys) if raw_keys is not None else {},
             workspace_memory_store=memory_store,
+            managed_geniffy_binding=os.environ.get("MEMORA_MANAGED_GENIFFY_BINDING"),
             mcp_signing_key=env.get("MEMORA_MCP_SIGNING_KEY", ""),
             project_store_key=env.get("MEMORA_PROJECT_STORE_KEY", ""),
             vault_address=env.get("MEMORA_VAULT_ADDR", ""),

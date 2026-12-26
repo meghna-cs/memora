@@ -3,6 +3,7 @@ from datetime import timedelta
 from uuid import UUID
 
 import pytest
+from argon2 import PasswordHasher
 from fastapi.testclient import TestClient
 from sqlalchemy import select, update
 from sqlalchemy.orm import Session
@@ -64,6 +65,24 @@ def test_registration_duplicate_and_session_lifecycle(identity_client):
     assert logout.status_code == 204 and "Max-Age=0" in logout.headers["set-cookie"]
     client.cookies.set(COOKIE, token)
     assert client.get("/api/auth/me").status_code == 401
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_login_rehashes_only_older_password_parameters(identity_client, legacy):
+    client, engine = identity_client
+    assert client.post("/api/auth/register", json=CREDENTIALS).status_code == 202
+    with Session(engine) as db, db.begin():
+        user = db.scalars(select(User)).one()
+        if legacy:
+            user.password_hash = PasswordHasher(time_cost=1, memory_cost=8192, parallelism=1).hash(CREDENTIALS["password"])
+        original = user.password_hash
+    response = client.post("/api/auth/login", json=CREDENTIALS)
+    assert response.status_code == 200 and original not in response.text
+    with Session(engine) as db:
+        stored = db.scalar(select(User.password_hash))
+    assert (stored != original) is legacy
+    assert PasswordHasher().verify(stored, CREDENTIALS["password"])
+    assert not PasswordHasher().check_needs_rehash(stored)
 
 
 def test_rotation_expiry_and_disabled_account(identity_client):

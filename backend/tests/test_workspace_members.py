@@ -61,7 +61,7 @@ def enroll(client, base, account, role="member"):
     return user_id
 
 
-def test_matching_account_can_join_once_and_access_same_projects(invitations_app):
+def test_matching_account_can_join_once_and_access_granted_projects(invitations_app):
     client, engine = invitations_app
     owner = login(client, "owner")
     base = workspace(client)
@@ -92,6 +92,10 @@ def test_matching_account_can_join_once_and_access_same_projects(invitations_app
     assert respond(client, token).status_code == 409
     assert respond(client, token, "decline").status_code == 409
     assert client.get(base).json()["role"] == "member"
+    assert client.get(f"{base}/projects/{project['id']}").status_code == 404
+    login(client, "owner", register=False)
+    assert client.put(f"{base}/projects/{project['id']}/access/{member}").status_code == 204
+    login(client, "new", register=False)
     assert client.get(f"{base}/projects/{project['id']}").json()["name"] == "Shared project"
     assert client.get("/api/projects/memora").status_code == 403
     assert client.post(f"{base}/projects", json={"name": "Unauthorized"}).status_code == 403

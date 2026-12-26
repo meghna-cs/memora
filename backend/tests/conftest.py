@@ -8,6 +8,8 @@ from fastapi.testclient import TestClient
 
 # These tests use explicit settings or process-only defaults.
 os.environ["MEMORA_LOAD_DOTENV"] = "0"
+os.environ["DATABASE_URL"] = "sqlite:///:memory:"
+os.environ["GENIFFY_API_KEY"] = ""
 
 
 @pytest.fixture

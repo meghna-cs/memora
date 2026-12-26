@@ -6,10 +6,10 @@ from fastapi import HTTPException
 from sqlalchemy import select
 
 from .geniffy import Geniffy
-from .models import Project, ProjectCredential, WorkspaceProject, as_utc, utc_now
+from .models import Project, ProjectCredential, as_utc, utc_now
 from .project_provisioning import PendingGeniffyProvisioner
 from .provider_secrets import SecretStore, SecretStoreError
-from .workspaces import member_workspace
+from .workspace_projects import authorized_project
 
 
 class ProjectMemory(NamedTuple):
@@ -64,22 +64,33 @@ class WorkspaceProviders:
         ))
         configured = set()
         for credential in credentials:
-            if self._active(active[credential.project_id], credential, require_expiry=True):
-                try:
-                    if self.secrets.get(credential.secret_ref):
-                        configured.add(credential.project_id)
-                except SecretStoreError:
-                    continue
+            if self.configuration(active[credential.project_id], credential) == "ready":
+                configured.add(credential.project_id)
         return configured
 
+    def configuration(self, project, credential):
+        if credential is None:
+            return "credential_missing"
+        if (credential.provider != "geniffy" or credential.space != project.provider_space
+                or project.provider_space != PendingGeniffyProvisioner().reserve(UUID(project.id)).space):
+            return "space_mismatch"
+        if credential.requested_expiry is None and credential.confirmed_expiry is None:
+            return "expiry_missing"
+        if not self._active(project, credential, require_expiry=True):
+            return "credential_expired"
+        try:
+            return "ready" if self.secrets.get(credential.secret_ref) else "secret_missing"
+        except SecretStoreError:
+            return "secret_unreadable"
+
+    def project_configuration(self, db, project):
+        credential = db.scalar(select(ProjectCredential).where(
+            ProjectCredential.project_id == project.id, ProjectCredential.status == "active",
+        ))
+        return self.configuration(project, credential)
+
     def for_project(self, db, user, workspace_id, project_id):
-        workspace, _ = member_workspace(db, user.id, workspace_id)
-        project = db.scalar(select(WorkspaceProject).where(
-            WorkspaceProject.workspace_id == workspace.id, WorkspaceProject.id == str(project_id),
-            WorkspaceProject.archived_at.is_(None),
-        ).execution_options(populate_existing=True))
-        if project is None:
-            raise HTTPException(404, "Workspace project not found.")
+        project = authorized_project(db, user.id, workspace_id, project_id)
         return self._client(project, self._credential(db, project))
 
     def _credential(self, db, project, *, require_expiry=False):
@@ -158,6 +169,12 @@ class AuthorizedMemoryClient:
 
     def read(self, path, *, params=None, ttl=15):
         value = self._client.read(path, params=params, ttl=ttl, authorize=self._authorize)
+        self._authorize()
+        return value
+
+    def cached(self, key, ttl, builder):
+        self._authorize()
+        value = self._client.cached(key, ttl, builder)
         self._authorize()
         return value
 

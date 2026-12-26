@@ -65,7 +65,7 @@ def category_counts(client, project):
                 raise HTTPException(502, "Geniffy returned an invalid source page cursor.")
             cursor = next_cursor
 
-    return client.reads.get(("source-category-counts", project.id), 15, aggregate)
+    return client.cached(("source-category-counts", project.id), 15, aggregate)
 
 
 def source_id(source):
@@ -110,6 +110,10 @@ def detail(client, project, item_id, source=None, *, fresh=False):
     ttl = 0 if fresh else 15
     if source is None:
         source = client.read(f"/v1/sources/{item_id}", ttl=ttl).get("source", {})
+    if source_id(source) != item_id:
+        raise HTTPException(502, "Geniffy returned a different source identifier.")
+    if not belongs_to_project(source, project):
+        raise HTTPException(404, "This source does not belong to the selected project.")
     page = client.read(f"/v1/sources/{item_id}/text", params={"limit": 100000}, ttl=ttl)
     text = page.get("text")
     if not isinstance(text, str):
@@ -206,6 +210,20 @@ def submit(client, project, data, *, previous=None, workflow=None):
         return _submit(client, project, data, previous=previous, workflow=workflow)
 
 
+def update_record(client, project, item_id, data):
+    with client.submission_lock:
+        previous = detail(client, project, item_id, fresh=True)
+        external_id = previous.get("external_id")
+        if (previous.get("source_text_unavailable") or previous.get("handoff") or previous.get("workflow")
+                or not isinstance(external_id, str)
+                or not re.fullmatch(rf"memora-{re.escape(project.id)}-[a-f0-9]{{64}}", external_id)):
+            raise HTTPException(409, "This source cannot be edited using the engineering record form.")
+        if data.type != previous["type"]:
+            raise HTTPException(422, "The engineering record category cannot be changed.")
+        data = data.model_copy(update={"source_agent": previous["source_agent"]})
+        return _submit(client, project, data, previous=previous)
+
+
 def _submit(client, project, data, *, previous=None, workflow=None):
     if isinstance(data, HandoffInput):
         handoff = data.model_dump(mode="json")
@@ -228,6 +246,8 @@ def _submit(client, project, data, *, previous=None, workflow=None):
     else:
         assert isinstance(data, MemoryInput)
         record = data.model_dump(mode="json")
+        if previous and previous.get("attributions"):
+            record["attributions"] = previous["attributions"]
     if workflow:
         record["workflow"] = workflow
     fingerprint = signature(record) if not workflow else (*signature(record), workflow)
@@ -247,6 +267,8 @@ def _submit(client, project, data, *, previous=None, workflow=None):
             existing = detail(client, project, source_id(matches[0]), matches[0], fresh=True)
             if existing.get("source_text_unavailable"):
                 raise HTTPException(409, "Remove the unavailable source before resubmitting this record.")
+            if isinstance(data, MemoryInput) and signature(existing) != signature(record):
+                raise HTTPException(409, "This submission belongs to a record that has been edited. Open the existing record to revise it.")
             attributions = existing.get("attributions") or [attribution(existing)]
             contributor = attribution(record)
             if isinstance(data, HandoffInput) or contributor in attributions:
@@ -278,6 +300,8 @@ def _submit(client, project, data, *, previous=None, workflow=None):
     })
     source = result.get("source")
     item_id = source_id(source)
+    if previous and previous["id"] != item_id:
+        client.invalidate_memory(previous["id"])
     client.invalidate_memory(item_id)
     return {
         **record, "id": item_id, "learning_status": source.get("status"),

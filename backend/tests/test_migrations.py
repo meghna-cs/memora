@@ -10,10 +10,13 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from backend.app.database import create_database_engine
-from backend.app.models import ProvisioningJob, Workspace, WorkspaceInvitation, WorkspaceMembership, WorkspaceProject, utc_now
+from backend.app.models import (
+    ProjectCredential, ProjectSecret, ProvisioningJob, Workspace, WorkspaceInvitation, WorkspaceMembership, WorkspaceProject,
+    WorkspaceProjectGrant, utc_now,
+)
 from backend.app.project_provisioning import enqueue_provisioning
 
-HEAD = "0008_project_memory_access"
+HEAD = "0012_account_agent_connections"
 
 LEGACY_PROJECT = (
     "CREATE TABLE project (id VARCHAR(48) NOT NULL PRIMARY KEY, name VARCHAR NOT NULL, "
@@ -125,12 +128,73 @@ def test_upgrade_from_phase_3a_preserves_demo_and_memberships(sqlite_engine):
         assert db.scalar(text("SELECT version_num FROM alembic_version")) == HEAD
 
 
+def test_dashboard_upgrade_preserves_registered_project_and_seeds_only_its_creator(sqlite_engine):
+    workspace_id = seed_phase_3a(sqlite_engine)
+    upgrade(sqlite_engine, "0008_project_memory_access")
+    project_id, credential_id = uuid4(), str(uuid4())
+    space = f"memora-wp-{project_id.hex}"
+    with Session(sqlite_engine) as db, db.begin():
+        db.execute(WorkspaceProject.__table__.insert().values(id=str(project_id), workspace_id=workspace_id, name="Existing manual project",
+                                slug="existing", created_by="owner", provider_space=space,
+                                provider_status="pending_provisioning"))
+        db.flush()
+        db.add(ProjectCredential(id=credential_id, project_id=str(project_id), provider="geniffy", space=space,
+                                 provider_key_id=5, secret_ref="render-key/fixture-only", version=1, status="active"))
+        membership_id = db.scalar(select(WorkspaceMembership.id).where(WorkspaceMembership.user_id == "owner"))
+    upgrade(sqlite_engine)
+    upgrade(sqlite_engine)
+    with Session(sqlite_engine) as db:
+        assert db.get(ProjectCredential, credential_id).secret_ref == "render-key/fixture-only"
+        assert db.get(WorkspaceProject, str(project_id)).provider_space == space
+        assert db.get(WorkspaceProject, str(project_id)).provider_account_binding is None
+        grant = db.scalars(select(WorkspaceProjectGrant)).one()
+        assert (grant.project_id, grant.membership_id) == (str(project_id), membership_id)
+
+
+def test_geniffy_binding_preserves_encrypted_keys_jobs_and_refuses_rebinding(sqlite_engine):
+    workspace = seed_phase_3a(sqlite_engine)
+    upgrade(sqlite_engine, "0009_workspace_dashboard")
+    project, credential, job = uuid4(), str(uuid4()), str(uuid4())
+    ref, space = f"pg-key/{credential}", f"memora-wp-{project.hex}"
+    with Session(sqlite_engine) as db, db.begin():
+        db.execute(WorkspaceProject.__table__.insert().values(
+            id=str(project), workspace_id=workspace, name="Existing encrypted project", slug="encrypted",
+            created_by="owner", provider_space=space, provider_status="pending_provisioning",
+        ))
+        db.add(ProjectSecret(reference=ref, ciphertext=b"opaque fixture"))
+        db.add(ProjectCredential(id=credential, project_id=str(project), provider="geniffy", space=space,
+                                 provider_key_id=17, secret_ref=ref, version=1, status="active"))
+        db.add(ProvisioningJob(id=job, project_id=str(project), target_space=space, phase="retire",
+                               status="verifying", attempt_number=1, revoked_key_id=16))
+    upgrade(sqlite_engine)
+    upgrade(sqlite_engine)
+    with Session(sqlite_engine) as db:
+        row = db.get(WorkspaceProject, str(project))
+        assert row.provider_account_binding is None and row.provider_space == space
+        assert db.get(ProjectSecret, ref).ciphertext == b"opaque fixture"
+        assert db.get(ProjectCredential, credential).status == "active"
+        assert db.get(ProvisioningJob, job).revoked_key_id == 16
+        row.provider_account_binding = str(uuid4())
+        with pytest.raises(IntegrityError, match="immutable"):
+            db.commit()
+        db.rollback()
+        managed, binding = uuid4(), str(uuid4())
+        row = WorkspaceProject(id=str(managed), workspace_id=workspace, name="Managed project", slug="managed",
+                               created_by="owner", provider_space=f"memora-wp-{managed.hex}",
+                               provider_status="pending_provisioning", provider_account_binding=binding)
+        db.add(row)
+        db.commit()
+        row.provider_account_binding = None
+        with pytest.raises(IntegrityError, match="immutable"):
+            db.commit()
+
+
 def test_upgrade_from_workspace_projects_preserves_projects_and_owner(sqlite_engine):
     workspace_id = seed_phase_3a(sqlite_engine)
     upgrade(sqlite_engine, "0004_workspace_projects")
     project_id = uuid4()
     with Session(sqlite_engine) as db:
-        db.add(WorkspaceProject(id=str(project_id), workspace_id=workspace_id, name="Existing project", slug="existing",
+        db.execute(WorkspaceProject.__table__.insert().values(id=str(project_id), workspace_id=workspace_id, name="Existing project", slug="existing",
                                 created_by="owner", provider_space=f"memora-wp-{project_id.hex}",
                                 provider_status="pending_provisioning"))
         db.commit()
@@ -151,7 +215,7 @@ def test_upgrade_from_invitations_preserves_rows_and_enforces_project_space_mapp
     invitation_id, project_id = uuid4(), uuid4()
     space = f"memora-wp-{project_id.hex}"
     with Session(sqlite_engine) as db:
-        db.add(WorkspaceProject(id=str(project_id), workspace_id=workspace_id, name="Existing project", slug="existing",
+        db.execute(WorkspaceProject.__table__.insert().values(id=str(project_id), workspace_id=workspace_id, name="Existing project", slug="existing",
                                 created_by="owner", provider_space=space, provider_status="pending_provisioning"))
         db.add(WorkspaceInvitation(id=str(invitation_id), workspace_id=workspace_id, invited_email="member@example.com",
                                    token_digest="0" * 64, invited_role="member", invited_by="owner", expires_at=utc_now()))
@@ -329,4 +393,6 @@ def test_fresh_postgresql_offline_migrations():
     assert "CREATE TABLE provisioning_job" in ddl and "CREATE TABLE project_credential" in ddl
     assert "CREATE UNIQUE INDEX uq_provisioning_job_active_project" in ddl
     assert "CREATE TABLE project_mcp_token" in ddl and "CREATE TABLE project_secret" in ddl
+    assert "CREATE TABLE workspace_project_grant" in ddl and "CREATE TABLE workspace_retrieval" in ddl
+    assert "CREATE TABLE workspace_benchmark" in ddl
     assert "FOREIGN KEY(project_id, target_space) REFERENCES workspace_project" in ddl

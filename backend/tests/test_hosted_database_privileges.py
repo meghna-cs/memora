@@ -11,7 +11,7 @@ from backend.app import main
 from backend.app.config import Settings
 from backend.app.database import create_database_engine
 from backend.app.models import Base
-from test_hosted_service import HOSTED_DB, ORIGIN, signup
+from test_hosted_service import HOSTED_DB, ORIGIN, TEST_SIGNUP_KEY, signup
 
 
 class InsufficientPrivilege(sqlite3.ProgrammingError):
@@ -36,7 +36,7 @@ def test_hosted_read_permission_failure_has_safe_statement_diagnostics(tmp_path,
     monkeypatch.setattr(main, "create_database_engine", lambda _: engine)
     monkeypatch.setattr(main, "initialize_database", lambda *args, **kwargs: None)
     settings = Settings(profile="service", frontend_origin=ORIGIN, database_url=HOSTED_DB,
-                        web_dist=root, workspace_memory_store="render-env")
+                        web_dist=root, workspace_memory_store="render-env", signup_key=TEST_SIGNUP_KEY)
 
     def unexpected_provider_call(_request):
         pytest.fail("Workspace and project metadata reads must not call Geniffy.")

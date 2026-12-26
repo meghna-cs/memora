@@ -143,14 +143,15 @@ def test_deletion_retries_and_recognizes_lost_success(adapter):
     client.delete_secret.assert_called_with(SecretId=identity["ARN"], RecoveryWindowInDays=7)
 
 
-def test_operator_credential_is_outside_project_adapter_and_web_startup(monkeypatch, adapter):
+@pytest.mark.parametrize("variable", ["GENIFFY_MASTER_API_KEY", "MEMORA_GENIFFY_OPERATOR_KEY"])
+def test_operator_credential_is_outside_project_adapter_and_web_startup(monkeypatch, adapter, variable):
     store, client, *_ = adapter
     for ref in ("memora/staging/operator/geniffy", f"{ARN_PREFIX}memora/staging/operator/geniffy-AbC123",
                 f"project-key/../operator/{uuid4()}"):
         with pytest.raises(SecretStoreError):
             store.get(ref)
     assert not client.mock_calls
-    monkeypatch.setenv("MEMORA_GENIFFY_OPERATOR_KEY", VALUE)
+    monkeypatch.setenv(variable, VALUE)
     with pytest.raises(RuntimeError, match="Worker provisioning credentials") as failed:
         create_app(Settings(profile="service", database_url="sqlite:///:memory:"))
     assert VALUE not in str(failed.value)

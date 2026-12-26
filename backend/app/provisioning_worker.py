@@ -9,7 +9,7 @@ from .geniffy import safe_request_id
 from .models import ProjectCredential, ProvisioningJob, Workspace, WorkspaceProject, as_utc, utc_now
 from .project_provisioning import ProviderFailure, ProvisioningProvider
 from .provider_secrets import SecretStore, SecretStoreError
-from .staging_provisioning import ActivationRejected
+from .staging_provisioning import ActivationRejected, LocalQueueApproval
 
 
 def provisioning_project(db, job, approval=None, *, lock=False):
@@ -74,10 +74,12 @@ class ProvisioningWorker:
         self.secret_backend = secret_backend
         self.reference_prefix = getattr(secrets, "reference_prefix", "project-key/")
 
-    def run_once(self, *, job_id) -> bool:
+    def run_once(self, *, job_id, should_stop=None) -> bool:
+        if should_stop is not None and should_stop():
+            return False
         if not job_id or self.approval is not None and not self.approval.allows_job(job_id):
             raise ActivationRejected("An explicitly approved job is required.")
-        job, phase = self._claim(job_id)
+        job, phase = self._claim(job_id, should_stop)
         if job is None:
             return False
         try:
@@ -104,7 +106,7 @@ class ProvisioningWorker:
                     phase = "reconcile"
                     self._reconcile(job, archived=project.archived_at is not None)
                 elif phase == "verify":
-                    self._verify(job)
+                    self._verify(job, require_confirmed_expiry=project.provider_account_binding is not None)
                 elif phase == "retire":
                     self._retire(job)
         except ActivationRejected:
@@ -125,7 +127,7 @@ class ProvisioningWorker:
         self._failure(job, phase, failure)
         return True
 
-    def _claim(self, job_id):
+    def _claim(self, job_id, should_stop=None):
         with self.sessions.begin() as db:
             sqlite_writer(db)
             if self.approval is not None:
@@ -139,7 +141,7 @@ class ProvisioningWorker:
             query = query.where(ProvisioningJob.id == job_id)
             job = db.scalar(query.order_by(ProvisioningJob.available_at, ProvisioningJob.created_at, ProvisioningJob.id)
                             .limit(1).with_for_update(skip_locked=True))
-            if job is None:
+            if job is None or should_stop is not None and should_stop():
                 return None, None
             if (job.secret_backend is not None and job.secret_backend != self.secret_backend
                     or self.secret_backend == "postgres-encrypted" and job.secret_backend is None and job.attempt_number):
@@ -235,6 +237,10 @@ class ProvisioningWorker:
     def _issue(self, job):
         if job.requested_expiry is not None and as_utc(job.requested_expiry) <= self.clock():
             raise ProviderFailure(issuance_rejected=True, code="requested_expiry_passed")
+        if isinstance(self.approval, LocalQueueApproval) and self.provider.list_keys(job.target_space):
+            self._finish(job, "operator_review", phase="reconcile", code="existing_provider_keys",
+                         message="The local project already has provider keys. Review them before issuing.")
+            return
         response = self.provider.issue_key(job.target_space, name=job.provider_key_name,
                                            expires_at=as_utc(job.requested_expiry) if job.requested_expiry else None)
         key = response.metadata
@@ -297,7 +303,7 @@ class ProvisioningWorker:
                 self._update(current, status, phase="issue", code="orphan_revoked",
                              message="The orphaned key was revoked.", retry_count=count)
 
-    def _verify(self, job):
+    def _verify(self, job, *, require_confirmed_expiry=False):
         candidate = self._candidate(job)
         secret = self.secrets.get(candidate.secret_ref) if candidate else None
         if secret is None:
@@ -306,11 +312,12 @@ class ProvisioningWorker:
             return
         confirmed = candidate.confirmed_expiry
         requested = candidate.requested_expiry
-        if ((requested is not None and as_utc(requested) <= self.clock())
+        if ((require_confirmed_expiry and (requested is None or confirmed is None))
+                or (requested is not None and as_utc(requested) <= self.clock())
                 or (confirmed is not None and (as_utc(confirmed) <= self.clock()
                                                or requested and as_utc(confirmed) != as_utc(requested)))):
             self._finish(job, "operator_review", code="expiry_mismatch",
-                         message="The provider returned an expired or mismatched credential.")
+                         message="The provider expiry is missing, expired, or mismatched.")
             return
         if not (self.provider.verify_scope(job.target_space, secret)
                 and self.provider.check_health(job.target_space, secret)):

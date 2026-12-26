@@ -1,6 +1,6 @@
 from urllib.parse import urlsplit
 from threading import Event
-from time import monotonic
+from time import monotonic, time
 from contextlib import contextmanager
 
 import httpx
@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session
 
 from backend.app import main
 from backend.app import config as app_config
+from backend.app.auth import issue_signup_code, signup_signature
 from backend.app.config import Settings
 from backend.app.database import create_database_engine, initialize_database
 from backend.app.invitation_delivery import InvitationDelivery
@@ -20,6 +21,7 @@ from backend.app.models import Project
 from test_migrations import upgrade
 
 ORIGIN = "https://memora.example.com"
+TEST_SIGNUP_KEY = "s" * 43
 HOSTED_DB = "postgresql://database.example.com/memora?sslmode=verify-full"
 
 
@@ -80,7 +82,8 @@ def hosted_api(tmp_path, monkeypatch):
     engine = create_database_engine(f"sqlite:///{(tmp_path / 'hosted.db').as_posix()}")
     upgrade(engine)
     monkeypatch.setattr(main, "create_database_engine", lambda _: engine)
-    config = Settings(profile="service", frontend_origin=ORIGIN, database_url=HOSTED_DB, web_dist=root)
+    config = Settings(profile="service", frontend_origin=ORIGIN, database_url=HOSTED_DB, web_dist=root,
+                      signup_key=TEST_SIGNUP_KEY)
     return config, engine
 
 
@@ -93,10 +96,35 @@ def hosted_client(hosted_api):
 
 def signup(client, email):
     credentials = {"email": email, "password": "hosted-test-password"}
-    assert client.post("/api/auth/register", json=credentials).status_code == 202
+    code = issue_signup_code(TEST_SIGNUP_KEY, email)
+    assert client.post("/api/auth/register", json={**credentials, "signup_code": code}).status_code == 202
     response = client.post("/api/auth/login", json=credentials)
     assert response.status_code == 200
     return response
+
+
+def test_hosted_signup_closed_without_key(hosted_api):
+    config, _ = hosted_api
+    with TestClient(main.create_app(config.model_copy(update={"signup_key": SecretStr("")})),
+                    base_url=ORIGIN, headers={"Origin": ORIGIN}) as client:
+        response = client.post("/api/auth/register", json={"email": "closed@example.com", "password": "hosted-test-password"})
+    assert response.status_code == 403
+    assert "Registration is closed" in response.json()["detail"]
+
+
+def test_hosted_signup_requires_valid_email_bound_code(hosted_client):
+    client, _ = hosted_client
+    email = "approved@example.com"
+    code = issue_signup_code(TEST_SIGNUP_KEY, email)
+    credentials = {"email": email, "password": "hosted-test-password"}
+    headers = {"Origin": ORIGIN}
+    expired = int(time()) - 1
+    for data in (credentials, {**credentials, "email": "other@example.com", "signup_code": code},
+                 {**credentials, "signup_code": f"v1.{expired}.{signup_signature(TEST_SIGNUP_KEY, email, expired)}"}):
+        denied = client.post("/api/auth/register", json=data, headers=headers)
+        assert denied.status_code == 403 and code not in denied.text
+    valid = client.post("/api/auth/register", json={**credentials, "email": email.upper(), "signup_code": code}, headers=headers)
+    assert valid.status_code == 202 and code not in valid.text
 
 
 def test_hosted_spa_and_https_session_share_origin(hosted_client):
@@ -114,8 +142,9 @@ def test_hosted_spa_and_https_session_share_origin(hosted_client):
         assert client.get(path, headers=navigation).status_code == 404
     assert client.get("/api/workspaces").status_code == 401
     credentials = {"email": "hosted@example.com", "password": "hosted-test-password"}
-    assert client.post("/api/auth/register", json=credentials).status_code == 403
-    assert client.post("/api/auth/register", json=credentials, headers={"Origin": ORIGIN}).status_code == 202
+    registration = {**credentials, "signup_code": issue_signup_code(TEST_SIGNUP_KEY, credentials["email"])}
+    assert client.post("/api/auth/register", json=registration).status_code == 403
+    assert client.post("/api/auth/register", json=registration, headers={"Origin": ORIGIN}).status_code == 202
     login = client.post("/api/auth/login", json=credentials, headers={"Origin": ORIGIN})
     cookie = login.headers["Set-Cookie"].lower()
     assert cookie.startswith("__host-memora_session=")

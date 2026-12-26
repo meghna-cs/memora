@@ -7,11 +7,11 @@ from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, SecretStr, field_validator
-from sqlalchemy import select, update
+from sqlalchemy import delete, select, update
 from sqlalchemy.orm import Session
 
 from .auth import TOKEN
-from .models import (Input, ProjectMcpToken, User, UserSession, WorkspaceInvitation, WorkspaceMembership,
+from .models import (AgentProjectGrant, Input, ProjectMcpToken, User, UserSession, WorkspaceInvitation, WorkspaceMembership,
                      WorkspaceProject, WorkspaceRole, utc_now)
 from .workspaces import lock_workspace, member_workspace
 
@@ -160,6 +160,8 @@ def workspace_members_router(session, current_user, settings, delivery, rate_lim
         target = target_membership(db, workspace.id, user_id)
         if target.role == WorkspaceRole.OWNER:
             raise HTTPException(409, "Use ownership transfer to change the owner's role.")
+        if target.role != data.role and data.role == WorkspaceRole.MEMBER:
+            db.execute(delete(AgentProjectGrant).where(AgentProjectGrant.membership_id == target.id))
         target.role = data.role
         db.commit()
         return Response(status_code=204)

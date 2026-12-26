@@ -1,6 +1,7 @@
 .env
 .env.*
 !.env.example
+!.env.local.example
 /.mcp.json
 /.vscode/mcp.json
 /.aws/
@@ -17,6 +18,24 @@ __pycache__/
 *.db
 *.db-shm
 *.db-wal
+*.sqlite
+*.sqlite3
+*.sqlite-*
+*.sqlite3-*
+*.pem
+*.key
+*.crt
+*.cer
+*.p12
+*.pfx
+*.dpapi
+*.dump
+*.dump.gz
+*.sql.gz
+*-dump.sql
+*-backup.sql
+secrets/
+backups/
 
 .DS_Store
 Thumbs.db

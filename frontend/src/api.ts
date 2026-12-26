@@ -6,10 +6,14 @@ export const QueryContext = createContext<{
   spaces: Readonly<Record<string, string>>; access?: QueryAccess;
 }>({ spaces: {} });
 export const queries = new QueryCache();
-const getProjectId = (path: string) => path.match(/^\/projects\/([^/?]+)/)?.[1];
+export const ProjectMemoryAvailability = createContext(true);
+const projectBase = (path: string) => path.match(/^\/(?:workspaces\/[^/?]+\/)?projects\/[^/?]+/)?.[0];
+const getProjectId = (path: string) => projectBase(path)?.split('/').at(-1);
 
 if (typeof window !== 'undefined') {
-  window.addEventListener('focus', () => queries.refreshStale());
+  window.addEventListener('focus', () => {
+    if (!document.hidden) queries.refreshStale();
+  });
 }
 
 export const categories = [
@@ -41,7 +45,7 @@ export interface Records { items: RecordItem[]; total: number | null; next?: num
 export interface NativeItem {
   id?: number | string; title?: string; text?: string; statement?: string; summary?: string; status?: string;
   created_at?: string; learned_at?: string; tool?: string; subject?: string; kind?: string; proof?: unknown; source?: unknown;
-  line?: string; card?: string;
+  line?: string; card?: string; passage?: string;
   decision?: string; proposal?: string;
 }
 export interface NativeResult {
@@ -49,13 +53,19 @@ export interface NativeResult {
   sessions?: NativeItem[]; total?: number; next?: number | null; drafts?: number; waiting?: number;
   review_first?: boolean; briefing?: string; context?: string;
   findings?: NativeItem[];
+  lessons?: NativeItem[]; episodes?: NativeItem[]; intentions?: NativeItem[];
+}
+
+export function recallItems(result: NativeResult) {
+  return [...(result.memories ?? []), ...(result.saved ?? []), ...(result.lessons ?? []),
+    ...(result.episodes ?? []), ...(result.intentions ?? [])];
 }
 export interface Retrievals {
   average_ms: number | null; sample_size: number;
-  items: { id: number; mode: string; milliseconds: number; succeeded: boolean; created_at: string }[];
+  items: { id: number | string; mode: string; milliseconds: number; succeeded: boolean; created_at: string }[];
 }
 export interface Benchmark {
-  id: number; trial: string; task: string; condition: 'off' | 'on'; seconds: number; attempts: number;
+  id: number | string; trial: string; task: string; condition: 'off' | 'on'; seconds: number; attempts: number;
   repeated_failures: number; tool_calls?: number; completed: boolean; notes: string; measurement_source: 'manual' | 'automated fixture';
 }
 
@@ -81,8 +91,8 @@ export async function api<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export async function send<T>(path: string, method: string, data?: unknown) {
+  const base = projectBase(path) ?? '';
   const id = getProjectId(path);
-  const base = id ? `/projects/${id}` : '';
   let result: T;
   try {
     result = await api<T>(path, { method, body: data === undefined ? undefined : JSON.stringify(data) });
@@ -114,6 +124,7 @@ export async function send<T>(path: string, method: string, data?: unknown) {
   } else if (/^\/(?:memories|handoffs|workflows)(?:\/|$)/.test(endpoint)) {
     const record = result as RecordItem | undefined;
     const deleted = method === 'DELETE' ? endpoint.split('/').at(-1) : undefined;
+    const previous = method === 'PATCH' && endpoint.startsWith('/memories/') ? endpoint.split('/').at(-1) : undefined;
     const recordId = deleted || record?.id;
     const handoff = endpoint.startsWith('/handoffs');
     const workflow = record?.workflow?.kind;
@@ -146,6 +157,9 @@ export async function send<T>(path: string, method: string, data?: unknown) {
         return isFromSource(fact, deleted) ? undefined : fact;
       }, false);
     }
+    if (previous && previous !== recordId) {
+      queries.invalidate((key) => key === `${base}/memories/${previous}`, () => undefined, false);
+    }
   }
   return result;
 }
@@ -174,12 +188,13 @@ export function refreshReviewOnReturn(base: string) {
   window.addEventListener('focus', refresh, true);
 }
 
-const workspacePolicy: QueryPolicy = { ...defaultPolicy, staleMs: 0 };
+export function useMemoryApi<T>(path: string | null) {
+  return useApi<T>(useContext(ProjectMemoryAvailability) ? path : null);
+}
 
-export function useApi<T>(path: string | null, revision = 0,
-  policy: QueryPolicy = path?.match(/^\/workspaces(?:\/|$)/) ? workspacePolicy : defaultPolicy) {
+export function useApi<T>(path: string | null, revision = 0, policy: QueryPolicy = defaultPolicy) {
   const { spaces, access } = useContext(QueryContext);
-  const project = (path && getProjectId(path)) || null;
+  const project = (path?.startsWith('/projects/') && getProjectId(path)) || null;
   const scope = queryScope(project, project ? spaces[project] ?? null : null, access);
   const entry = queries.entry(path, scope, policy);
   const last = useRef({ entry, revision });

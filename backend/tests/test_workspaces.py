@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 from backend.app.config import Settings
 from backend.app.database import create_database_engine
 from backend.app.main import create_app
-from backend.app.models import Base, Workspace, WorkspaceMembership, WorkspaceProject
+from backend.app.models import Base, ProvisioningJob, Workspace, WorkspaceMembership, WorkspaceProject
 
 ORIGIN = "http://localhost:5173"
 PASSWORD = "workspace-test-password"
@@ -42,6 +42,28 @@ def create_workspace(client, name):
     response = client.post(BASE, json={"name": name})
     assert response.status_code == 201, response.text
     return response.json()
+
+
+def test_project_limit_counts_pending_failed_and_archived_projects(workspace_api):
+    client, engine = workspace_api
+    login(client, "limited-owner")
+    first = create_workspace(client, "First workspace")["id"]
+    second = create_workspace(client, "Second workspace")["id"]
+    ids = []
+    for index, workspace in enumerate((first, first, second)):
+        response = client.post(f"{BASE}/{workspace}/projects", json={"name": f"Project {index}"})
+        assert response.status_code == 201
+        ids.append(response.json()["id"])
+    assert client.post(f"{BASE}/{first}/projects/{ids[0]}/archive").status_code == 200
+    with Session(engine) as db, db.begin():
+        failed = db.scalar(select(ProvisioningJob).where(ProvisioningJob.project_id == ids[1]))
+        failed.status = "permanently_failed"
+    denied = client.post(f"{BASE}/{second}/projects", json={"name": "Additional project"})
+    assert denied.status_code == 409 and "Archived and failed" in denied.json()["detail"]
+    with Session(engine) as db:
+        assert db.scalar(select(func.count()).select_from(WorkspaceProject)) == 3
+        assert db.scalar(select(func.count()).select_from(ProvisioningJob)) == 3
+    assert client.post(f"{BASE}/{first}/projects/{ids[0]}/restore").status_code == 200
 
 
 def test_creates_workspace_with_owner_and_collision_safe_slug(workspace_api):
@@ -258,8 +280,10 @@ def test_project_authorization_resolves_membership_and_workspace_pair(workspace_
     assert client.post(f"{first_path}/restore").status_code == 200
     assert client.get(second_base).status_code == 404
 
+    assert client.put(f"{first_path}/access/{member}").status_code == 204
     login(client, "project-member", register=False)
-    assert {row["id"] for row in client.get(first_base).json()} == {first_project["id"], admin_project["id"]}
+    assert {row["id"] for row in client.get(first_base).json()} == {first_project["id"]}
+    assert client.get(f"{first_base}/{admin_project['id']}").status_code == 404
     assert client.get(first_path).json()["name"] == "Managed by admin"
     assert client.post(first_base, json={"name": "Forbidden"}).status_code == 403
     assert client.patch(first_path, json={"name": "Forbidden"}).status_code == 403

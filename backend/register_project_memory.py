@@ -46,6 +46,8 @@ def register(engine, *, workspace_id, project_id, credential_id, key_id, cutoff,
         ).with_for_update())
         if project is None or project.provider_space != expected:
             raise RegistrationRejected("The selected active project and its reserved space did not match.")
+        if project.provider_account_binding is not None:
+            raise RegistrationRejected("This project uses managed Geniffy provisioning.")
         active = db.scalar(select(ProjectCredential).where(ProjectCredential.project_id == project.id,
                                                           ProjectCredential.status == "active"))
         existing = db.get(ProjectCredential, str(credential_id))

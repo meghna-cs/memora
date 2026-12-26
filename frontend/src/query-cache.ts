@@ -48,7 +48,7 @@ export class ApiError extends Error {
 
 export function normalizeQuery(path: string) {
   const url = new URL(path, 'http://memora.local');
-  const projectPath = url.pathname.replace(/^\/projects\/[^/]+/, '');
+  const projectPath = url.pathname.replace(/^\/(?:workspaces\/[^/]+\/)?projects\/[^/]+/, '');
   if (/^\/(?:memories|facts|handoffs|workflows\/[^/]+)$/.test(projectPath)) {
     if (url.searchParams.get('cursor') === '0') url.searchParams.delete('cursor');
   }
@@ -127,7 +127,7 @@ export class QueryCache {
       }
       if (workspaceDenied) {
         entry.updatedAt = null;
-        if (/^\/workspaces\/[^/]+$/.test(entry.path)) {
+        if (/^\/workspaces\/[^/]+(?:\/projects\/[^/?]+)?$/.test(entry.path)) {
           this.invalidate((path, scope) => scope === entry.scope && path.startsWith(`${entry.path}/`),
             () => undefined, false);
         }

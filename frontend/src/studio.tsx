@@ -1,10 +1,10 @@
-import { useState } from 'react';
+import { useContext, useState } from 'react';
 import { BookOpenText, Crosshair, GitPullRequest, Landmark, Search } from 'lucide-react';
 import { Link, Navigate, useParams } from 'react-router-dom';
-import { send, useApi } from './api';
+import { send, useMemoryApi, ProjectMemoryAvailability } from './api';
 import type { NativeResult, Records } from './api';
 import { ActionResult, Dialog, Feedback, Heading, NativeList, Panel, RecordList, lines, useAction, values } from './components';
-import { dashboardPath } from './routes';
+import { useProjectPath } from './routes';
 
 type Field = { key: string; label: string; lines?: boolean; options?: string[] };
 const studio = {
@@ -29,13 +29,14 @@ const studio = {
 type Kind = keyof typeof studio;
 
 export function WorkflowStudio({ base }: { base: string }) {
+  const projectPath = useProjectPath();
   const { kind } = useParams();
-  if (kind && !Object.hasOwn(studio, kind)) return <Navigate to={dashboardPath('/workflows')} replace />;
+  if (kind && !Object.hasOwn(studio, kind)) return <Navigate to={projectPath('/workflows')} replace />;
   return <>
     {!kind && <Heading title="Workflow Studio" subtitle="Capture evidence in a format that fits the engineering decision." />}
     <nav className="studio-nav" aria-label="Engineering workflows">{(Object.keys(studio) as Kind[]).map((key) => {
       const { icon: Icon, title, description } = studio[key];
-      return <Link key={key} to={dashboardPath(`/workflows/${key}`)} aria-current={key === kind ? 'page' : undefined}>
+      return <Link key={key} to={projectPath(`/workflows/${key}`)} aria-current={key === kind ? 'page' : undefined}>
         <Icon size={18} /><strong>{title}</strong>{!kind && <span>{description}</span>}
       </Link>;
     })}</nav>
@@ -44,6 +45,7 @@ export function WorkflowStudio({ base }: { base: string }) {
 }
 
 function Workflow({ base, kind }: { base: string; kind: Kind }) {
+  const available = useContext(ProjectMemoryAvailability);
   const { title, description } = studio[kind];
   const fields: Field[] = studio[kind].fields;
   const [editing, setEditing] = useState(false);
@@ -52,26 +54,27 @@ function Workflow({ base, kind }: { base: string; kind: Kind }) {
   const save = useAction();
   const search = useAction();
   const path = `${base}/workflows/${kind}`;
-  const entries = useApi<Records>(`${path}?cursor=${cursor}`);
+  const entries = useMemoryApi<Records>(`${path}?cursor=${cursor}`);
   return <>
-    <Heading title={title} subtitle={description} action={<button className="button primary" onClick={() => setEditing(true)}>Create record</button>} />
+    <Heading title={title} subtitle={description} action={<button className="button primary" disabled={!available} onClick={() => setEditing(true)}>Create record</button>} />
     {kind === 'repo' && <p className="muted">Runbooks link to evidence supplied by contributors. Repository contents and history are not ingested.</p>}
     <Panel title="Retrieve from this workflow">
       <form className="action-form" onSubmit={(event) => {
         const data = values(event);
+        if (!available) return;
         setRecall(undefined);
         void search.run(async () => setRecall(await send<NativeResult>(`${path}/recall`, 'POST', data)));
       }}><label className="grow">Question<input name="cue" required maxLength={2000} /></label>
-        <button className="button primary" disabled={search.pending}><Search size={16} /> Retrieve</button></form>
+        <button className="button primary" disabled={!available || search.pending}><Search size={16} /> Retrieve</button></form>
       <Feedback loading={search.pending} /><ActionResult {...search} />
-      {recall && <><pre className="output">{recall.context}</pre><NativeList items={recall.memories ?? []} empty="No learned facts matched." factLinks /></>}
+      {available && recall && <><pre className="output">{recall.context}</pre><NativeList items={recall.memories ?? []} empty="No learned facts matched." factLinks /></>}
     </Panel>
     <Panel title="Evidence ledger"><Feedback {...entries} />{entries.data && <RecordList items={entries.data.items} />}
       <div className="actions">{cursor > 0 && <button className="button" onClick={() => setCursor(0)}>First page</button>}
         {entries.data?.next != null && <button className="button" onClick={() => setCursor(entries.data!.next!)}>Next page</button>}</div>
       <ActionResult error={editing ? '' : save.error} notice={save.notice} />
     </Panel>
-    {editing && <Dialog title={`Create ${title} record`} close={() => setEditing(false)}>
+    {available && editing && <Dialog title={`Create ${title} record`} close={() => setEditing(false)}>
       <form className="form" onSubmit={(event) => {
         const data = values(event);
         const payload: Record<string, string | string[]> = { ...data, workflow: kind, related_memories: lines(data.related_memories) };

@@ -1,12 +1,16 @@
 import { useState } from 'react';
-import { ArrowUpRight, Boxes, ChevronRight, Copy, Plus, RefreshCw } from 'lucide-react';
-import { Link } from 'react-router-dom';
-import { api, date, queries, useApi } from './api';
+import { ArrowUpRight, Boxes, Plus } from 'lucide-react';
+import { Link, Navigate, Route, Routes, useLocation } from 'react-router-dom';
+import { api, date, ProjectMemoryAvailability, queries, useApi } from './api';
+import type { QueryState } from './query-cache';
 import { ActionResult, Dialog, Feedback, Heading, Panel, StatusTag, useAction, values } from './components';
-import { workspacePath, workspaceProjectPath } from './routes';
+import { ProjectRouteContext, ProjectViewContext, workspaceProjectPath } from './routes';
 import { WorkspaceMemory } from './WorkspaceMemory';
+import { Analytics, Overview, Review } from './pages';
+import { Explorer, FactDetail, Handoffs, MemoryDetail, Recall } from './workflows';
+import { WorkflowStudio } from './studio';
 
-interface WorkspaceProjectInfo {
+export interface WorkspaceProjectInfo {
   id: string;
   name: string;
   repository_url: string | null;
@@ -14,7 +18,41 @@ interface WorkspaceProjectInfo {
   provider_status: 'pending_provisioning' | 'ready';
   memory_configured?: boolean;
   mcp_available?: boolean;
-  memory_setup?: 'waiting' | 'retrying' | 'needs_attention';
+  memory_setup?: 'queued' | 'provisioning' | 'retrying' | 'needs_attention';
+  memory_blocker?: keyof typeof memoryBlockers;
+}
+
+const memoryBlockers = {
+  credential_missing: 'No active Geniffy credential is registered for this project.',
+  space_mismatch: 'The credential does not match this project’s reserved space.',
+  expiry_missing: 'The credential is missing its expiry or operator cutoff.',
+  credential_expired: 'The credential has expired or reached its operator cutoff.',
+  secret_missing: 'The registered credential secret is unavailable.',
+  secret_unreadable: 'The stored credential could not be verified or decrypted.',
+};
+
+function ProjectAccess({ endpoint, workspaceId }: { endpoint: string; workspaceId: string }) {
+  const path = `${endpoint}/access`;
+  const grants = useApi<string[]>(path);
+  const members = useApi<{ user_id: string; email: string; role: string }[]>(`/workspaces/${encodeURIComponent(workspaceId)}/members`);
+  const action = useAction();
+  const collaborators = members.data?.filter((member) => member.role === 'member');
+  return <Panel title="Project access" description="Workspace owners and admins already have access. Grant other members access to this project individually.">
+    <Feedback {...members} />
+    <Feedback {...grants} empty={collaborators?.length === 0 ? 'There are no workspace members to grant access to.' : undefined} />
+    {grants.data && <ul className="records">{collaborators?.map((member) => {
+      const granted = grants.data?.includes(member.user_id);
+      return <li key={member.user_id} className="compact-row"><span>{member.email}</span>
+        <button className="button small" disabled={action.pending} onClick={() => void action.run(async () => {
+          await api(`${path}/${encodeURIComponent(member.user_id)}`, { method: granted ? 'DELETE' : 'PUT' });
+          queries.invalidate((key) => key === path);
+        }, granted ? 'Project access removed.' : 'Project access granted.')}>
+          {granted ? 'Remove access' : 'Grant access'}
+        </button>
+      </li>;
+    })}</ul>}
+    <ActionResult {...action} />
+  </Panel>;
 }
 
 function refreshProjects(base: string, project: WorkspaceProjectInfo) {
@@ -24,71 +62,17 @@ function refreshProjects(base: string, project: WorkspaceProjectInfo) {
 }
 
 function MemoryStatus({ project }: { project: WorkspaceProjectInfo }) {
+  const setup = {
+    queued: 'Queued',
+    provisioning: 'Provisioning',
+    retrying: 'Retrying',
+    needs_attention: 'Needs attention',
+  };
   return <span className={`tag ${project.archived_at ? '' : project.memory_configured ? 'mint' : 'amber'}`}>
     {project.archived_at ? 'Memory paused' : project.provider_status === 'ready' ? 'Project memory ready'
-      : project.memory_configured ? 'Demo key configured' : 'Pending provisioning'}
+      : project.memory_configured ? 'Demo key configured'
+        : project.memory_setup ? setup[project.memory_setup] : 'Pending provisioning'}
   </span>;
-}
-
-interface McpConnection { id: string; expires_at: number; connected_at: number | null }
-
-function ProjectMcp({ base, workspaceId, projectId }: { base: string; workspaceId: string; projectId: string }) {
-  const [grant, setGrant] = useState<McpConnection & { token: string }>();
-  const [removing, setRemoving] = useState<McpConnection>();
-  const path = `${base}/mcp-credentials`;
-  const connections = useApi<McpConnection[]>(path);
-  const action = useAction();
-  const denied = connections.errorStatus !== undefined && [401, 403, 404].includes(connections.errorStatus);
-  const suffix = projectId.replaceAll('-', '');
-  const variable = `MEMORA_MCP_${suffix.toUpperCase()}`;
-  const url = `${window.location.origin}/api/mcp/${encodeURIComponent(workspaceId)}/${encodeURIComponent(projectId)}`;
-  const config = `[mcp_servers.memora_${suffix}]\nurl = ${JSON.stringify(url)}\nbearer_token_env_var = "${variable}"`;
-  return <Panel title="Connect Codex in VS Code" description="Give Codex access to this project’s memory across chats.">
-    {denied ? <Feedback error={connections.error} /> : <>
-      <div className="mcp-layout">
-        <ol className="instruction-list">
-          <li>Open Codex settings in VS Code and add this entry to your user <code>config.toml</code>.</li>
-          <li>Create a connection token below and set it as <code>{variable}</code> in the environment that starts VS Code.</li>
-          <li>Restart VS Code from that environment. Open Codex and use <code>/mcp</code> to verify the connection.</li>
-        </ol>
-        <div className="form mcp-config"><label>Codex configuration<textarea readOnly rows={3} value={config} /></label>
-          <div className="actions"><button className="button" disabled={action.pending} onClick={() => void action.run(() => navigator.clipboard.writeText(config), 'Configuration copied.')}><Copy size={15} aria-hidden="true" /> Copy configuration</button>
-          <button className="button primary" disabled={action.pending} onClick={() => void action.run(async () => {
-            setGrant(await api<McpConnection & { token: string }>(`${base}/mcp-credential`, { method: 'POST' }));
-            queries.invalidate((key) => key === path);
-          })}>Create connection token</button></div>
-          {grant && <div className="token-handoff">
-            <button className="button" disabled={action.pending} onClick={() => void action.run(() => navigator.clipboard.writeText(grant.token), 'Token copied.')}><Copy size={15} aria-hidden="true" /> Copy connection token</button>
-            <p className="muted">Expires by {date(new Date(grant.expires_at * 1000).toISOString())}. Keep the token out of configuration files and source control.</p>
-          </div>}
-          {!removing && <ActionResult {...action} />}
-        </div>
-      </div>
-      <div className="tool-history">
-        <div className="panel-head"><h3>Active connections</h3><button className="button small" disabled={connections.loading || connections.refreshing}
-          onClick={() => queries.invalidate((key) => key === path)}><RefreshCw size={14} aria-hidden="true" /> Refresh connection status</button></div>
-        <Feedback {...connections} empty={connections.data?.length === 0 ? 'No active connection tokens.' : undefined} />
-        {!!connections.data?.length && <ul className="records" aria-label="Codex connections">
-          {connections.data.map((entry) => <li className="compact-row" key={entry.id}>
-            <div>{entry.connected_at ? <><StatusTag value="connected" /> <small>Last handshake {date(new Date(entry.connected_at * 1000).toISOString())}</small></> : <span className="tag amber">Waiting for Codex</span>}
-              <small className="connection-expiry">Expires {date(new Date(entry.expires_at * 1000).toISOString())}</small></div>
-            <button className="button small" disabled={action.pending} onClick={() => setRemoving(entry)}>Revoke token</button>
-          </li>)}
-        </ul>}
-      </div>
-      {removing && <Dialog title="Revoke Codex connection?" close={() => setRemoving(undefined)}>
-        <p>Codex will need a new token to use this connection again.</p>
-        <button className="button" disabled={action.pending} onClick={() => void action.run(async () => {
-          await api(`${path}/${encodeURIComponent(removing.id)}`, { method: 'DELETE' });
-          queries.invalidate((key) => key === path,
-            (previous) => (previous as McpConnection[] | undefined)?.filter((entry) => entry.id !== removing.id));
-          if (grant?.id === removing.id) setGrant(undefined);
-          setRemoving(undefined);
-        }, 'Connection token revoked.')}>Confirm revoke</button>
-        <ActionResult error={action.error} notice="" />
-      </Dialog>}
-    </>}
-  </Panel>;
 }
 
 function ProjectForm({ base, project, close, saved }: {
@@ -96,6 +80,7 @@ function ProjectForm({ base, project, close, saved }: {
 }) {
   const action = useAction();
   const title = project ? 'Edit project' : 'Create project';
+  const submitLabel = project ? 'Save' : 'Create project';
   return <Dialog title={title} close={close}>
     <form className="form" onSubmit={(event) => {
       const { name, repository_url } = values(event);
@@ -111,24 +96,27 @@ function ProjectForm({ base, project, close, saved }: {
       <label>Project name<input name="name" required maxLength={200} defaultValue={project?.name} /></label>
       <label>Repository URL (optional)<input type="url" name="repository_url" maxLength={2083}
         defaultValue={project?.repository_url ?? ''} placeholder="https://github.com/your-team/project" /></label>
-      <button className="button primary" disabled={action.pending}>{action.pending ? 'Saving…' : title}</button>
+      <button className="button primary" disabled={action.pending}>{action.pending ? 'Saving…' : submitLabel}</button>
       <ActionResult {...action} />
     </form>
   </Dialog>;
 }
 
-export function WorkspaceProjects({ workspaceId, workspaceName, projectId, canManage }: {
-  workspaceId: string; workspaceName: string; projectId?: string; canManage: boolean;
+export function WorkspaceProjects({ workspaceId, projectId, canManage, list, detail, refreshMemory }: {
+  workspaceId: string; projectId?: string; canManage: boolean;
+  list: QueryState<WorkspaceProjectInfo[]>; detail: QueryState<WorkspaceProjectInfo>; refreshMemory: () => void;
 }) {
   const base = `/workspaces/${encodeURIComponent(workspaceId)}/projects`;
   const endpoint = projectId ? `${base}/${encodeURIComponent(projectId)}` : null;
-  const list = useApi<WorkspaceProjectInfo[]>(endpoint ? null : base);
-  const [memoryRevision, setMemoryRevision] = useState(0);
-  const detail = useApi<WorkspaceProjectInfo>(endpoint, memoryRevision);
+  const { pathname } = useLocation();
+  const [viewState] = useState(() => new Map<string, string>());
   const [editing, setEditing] = useState(false);
   const [notice, setNotice] = useState('');
   const action = useAction();
   const project = detail.data;
+  const root = projectId ? workspaceProjectPath(workspaceId, projectId) : '';
+  const overview = pathname.replace(/\/$/, '') === root;
+  const memoryAvailable = Boolean(project?.memory_configured && !project.archived_at);
 
   function setArchived(archive: boolean) {
     if (!endpoint) return;
@@ -141,37 +129,58 @@ export function WorkspaceProjects({ workspaceId, workspaceName, projectId, canMa
 
   return <>
     {projectId ? <>
-      <nav className="project-breadcrumbs" aria-label="Project breadcrumbs">
-        <Link className="breadcrumb-link" to={workspacePath()}>All workspaces</Link>
-        <ChevronRight size={14} aria-hidden="true" />
-        <Link className="breadcrumb-link" to={workspacePath(workspaceId)} aria-label={`${workspaceName} · Back to projects`}>{workspaceName}</Link>
-      </nav>
-      <Heading title={project?.name ?? 'Project details'} subtitle="Project settings, engineering memory, and agent connections." action={project && canManage && <div className="actions">
+      <Heading context title={project?.name ?? 'Project details'} subtitle="Project settings and engineering memory." action={project && canManage && <div className="actions">
         <button className="button" onClick={() => { setNotice(''); setEditing(true); }}>Edit project</button>
         <button className="button" disabled={action.pending} onClick={() => setArchived(!project.archived_at)}>
           {project.archived_at ? 'Restore project' : 'Archive project'}
         </button>
       </div>} />
-      <Panel title="Project details">
+      {!project ? <Panel title="Project details"><Feedback {...detail} /></Panel> : <>
         <Feedback {...detail} />
         <ActionResult error={action.error} notice={notice || action.notice} />
-        {project && <>
-          <dl className="kv project-metadata">
-            <dt>Status</dt><dd><StatusTag value={project.archived_at ? 'archived' : 'active'} />{project.archived_at && <small> {date(project.archived_at)}</small>}</dd>
-            <dt>Repository</dt><dd>{project.repository_url
-              ? <a className="project-repository" href={project.repository_url} target="_blank" rel="noreferrer">{project.repository_url}</a>
-              : 'No repository linked'}</dd>
-            <dt>Geniffy</dt><dd><MemoryStatus project={project} /></dd>
-          </dl>
-          {!project.memory_configured && !project.archived_at && <div className="tool-history">
-            {project.memory_setup === 'retrying' && <p className="muted">Memory setup will retry automatically.</p>}
-            {project.memory_setup === 'needs_attention' && <p className="muted">Memory setup needs operator attention.</p>}
-            <button className="button small" onClick={() => setMemoryRevision((value) => value + 1)}>Check memory status</button>
-          </div>}
-        </>}
-      </Panel>
-      {endpoint && project?.memory_configured && !project.archived_at && <WorkspaceMemory key={endpoint} endpoint={endpoint} />}
-      {endpoint && project?.mcp_available && !project.archived_at && <ProjectMcp base={endpoint} workspaceId={workspaceId} projectId={projectId} />}
+        {overview && <dl className="project-summary" aria-label="Project details">
+          <div><dt>Status</dt><dd><StatusTag value={project.archived_at ? 'archived' : 'active'} />{project.archived_at && <small> {date(project.archived_at)}</small>}</dd></div>
+          <div><dt>Geniffy</dt><dd><MemoryStatus project={project} /></dd></div>
+          <div><dt>Repository</dt><dd>{project.repository_url
+            ? <a className="project-repository" href={project.repository_url} target="_blank" rel="noreferrer">{project.repository_url}</a>
+            : 'No repository linked'}</dd></div>
+        </dl>}
+      </>}
+      {project && !memoryAvailable && <div className="actions tool-history" role="status">
+        <p className="muted">{project.archived_at ? 'Memory is paused while this project is archived.' :
+          project.memory_setup === 'queued' ? 'Project memory setup is queued.' :
+          project.memory_setup === 'provisioning' ? 'MEMORA is setting up this project’s memory.' :
+          project.memory_blocker ? memoryBlockers[project.memory_blocker] : 'Geniffy memory is disconnected for this project.'}</p>
+        {project.memory_setup === 'retrying' && <p className="muted">Memory setup is waiting to retry.</p>}
+        {project.memory_setup === 'needs_attention' && <p className="muted">Memory setup needs operator attention.</p>}
+        {!project.archived_at && <button className="button small" disabled={detail.refreshing}
+          onClick={refreshMemory}>Check memory status</button>}
+      </div>}
+      {endpoint && project && <ProjectRouteContext.Provider value={root}>
+        <ProjectViewContext.Provider value={viewState}>
+        <ProjectMemoryAvailability.Provider value={memoryAvailable}>
+        <Routes>
+          {canManage && <Route path="access" element={<ProjectAccess endpoint={endpoint} workspaceId={workspaceId} />} />}
+            <Route index element={<Overview project={project} base={endpoint}
+              memoryTools={<WorkspaceMemory key={endpoint} endpoint={endpoint} />} />} />
+            <Route path="memory" element={<Explorer key="explorer" base={endpoint} />} />
+            <Route path="records" element={<Explorer key="records" base={endpoint} section="records" />} />
+            <Route path="memory/:id" element={<MemoryDetail base={endpoint} />} />
+            <Route path="facts" element={<Explorer key="facts" base={endpoint} section="learned" />} />
+            <Route path="facts/:id" element={<FactDetail base={endpoint} />} />
+            <Route path="search" element={<Recall base={endpoint} />} />
+            <Route path="review" element={<Review base={endpoint} canDecide={canManage} />} />
+            <Route path="handoffs" element={<Handoffs base={endpoint} />} />
+            <Route path="handoffs/:id" element={<MemoryDetail base={endpoint} />} />
+            <Route path="analytics" element={<Analytics base={endpoint} />} />
+            <Route path="workflows" element={<WorkflowStudio base={endpoint} />} />
+            <Route path="workflows/:kind" element={<WorkflowStudio base={endpoint} />} />
+            <Route path="connections" element={<Navigate to="/app/agent-connections" replace />} />
+            <Route path="*" element={<Feedback empty="This project page could not be found." />} />
+        </Routes>
+        </ProjectMemoryAvailability.Provider>
+        </ProjectViewContext.Provider>
+      </ProjectRouteContext.Provider>}
     </> : <Panel title="Projects" action={canManage && <button className="button primary" onClick={() => {
       setNotice(''); setEditing(true);
     }}><Plus size={16} /> Create project</button>}>

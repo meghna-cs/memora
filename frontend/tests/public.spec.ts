@@ -2,23 +2,68 @@ import { expect, test } from '@playwright/test';
 
 const publicSite = 'http://localhost:15174';
 
+test('homepage motion responds to the pointer and respects reduced motion', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.emulateMedia({ reducedMotion: 'no-preference' });
+  await page.goto(publicSite);
+  const home = page.locator('.motion-landing');
+  const cta = page.locator('.public-actions .public-primary');
+  const title = page.getByRole('heading', { level: 1 });
+  await title.hover();
+  await expect(title).toHaveCSS('scale', '1.035');
+  const login = page.getByRole('banner').getByRole('link', { name: 'Login' });
+  await login.hover();
+  await expect(login).toHaveCSS('scale', '1.04');
+  const flow = page.getByRole('figure', { name: 'Example memory flow' });
+  await flow.hover({ position: { x: 35, y: 30 } });
+  await expect(flow).toHaveCSS('transform', /^matrix3d/);
+  await expect(cta).toBeVisible();
+  await cta.hover({ position: { x: 8, y: 6 } });
+  await expect(home).toHaveAttribute('data-pointer-active', '');
+  await expect.poll(() => cta.evaluate((node) => getComputedStyle(node).transform)).not.toBe('matrix(1, 0, 0, 1, 0, 0)');
+  const section = page.locator('.memory-index');
+  await section.scrollIntoViewIfNeeded();
+  await expect(section).toHaveAttribute('data-entered', '');
+  await page.evaluate(() => window.scrollTo(0, 0));
+  await expect(section).toHaveAttribute('data-entered', '');
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await expect(home).not.toHaveAttribute('data-pointer-active', '');
+  await expect(page.locator('.hero-line').first()).toHaveCSS('animation-name', 'none');
+  await expect(cta).toHaveCSS('transform', 'none');
+  await cta.click();
+  await expect(page).toHaveURL(publicSite + '/signup');
+});
+
 test('public homepage renders, links to key sections, and makes no API requests', async ({ page }, info) => {
   const requests: string[] = [];
   page.on('request', (request) => requests.push(request.url()));
   await page.setViewportSize({ width: 1440, height: 980 });
   await page.goto(publicSite);
-  await expect(page.getByRole('heading', { level: 1 })).toHaveText('One shared engineering memory for every AI agent.');
-  await expect(page.getByRole('figure', { name: 'Example memory flow' })).toContainText('Claude Code');
-  await expect(page.getByRole('heading', { name: 'Give each agent the same project memory.' })).toBeVisible();
+  await expect(page.getByRole('heading', { level: 1 })).toHaveText(/Your AI forgets\.\s*Keep what\s*you learned\./);
+  await expect(page.getByRole('figure', { name: /Project memory/ })).toContainText('Claude Code');
+  await expect(page.getByRole('heading', { name: 'The next session shouldn’t start from zero.' })).toBeVisible();
+  const flow = page.getByRole('figure', { name: 'Example memory flow' });
+  await expect(flow.getByRole('listitem')).toHaveText([
+    'CodexSave a verified fix', 'Shared project memory', 'Claude CodeRetrieve it in a fresh session',
+  ]);
   await page.getByRole('link', { name: 'See how it works' }).click();
   await expect(page).toHaveURL(/#how-it-works$/);
-  await expect(page.getByRole('heading', { name: 'Connect agents' })).toBeVisible();
-  await expect(page.getByText(/Automatic recall and saving depend/)).toBeVisible();
-  await page.getByRole('navigation', { name: 'Product navigation' }).getByRole('link', { name: 'Features' }).click();
+  await expect(page.getByRole('heading', { name: 'Connect your agent' })).toBeVisible();
+  await expect(page.getByText('One connection. Explicit project access.')).toBeVisible();
+  await page.getByRole('navigation', { name: 'Product navigation' }).getByRole('link', { name: 'What it remembers' }).click();
   await expect(page).toHaveURL(/#features$/);
-  for (const name of ['Dead-End Firewall', 'Architecture Guardian', 'RepoMentor', 'ReviewDNA', 'IncidentMemory', 'Agent Handoff OS']) {
-    await expect(page.getByRole('heading', { name })).toBeVisible();
-  }
+  const index = page.getByRole('heading', { name: 'What MEMORA remembers' });
+  await expect(index).toBeVisible();
+  await expect(page.locator('.memory-index dt')).toHaveText([
+    'Technical decisions', 'Failed approaches', 'Verified fixes', 'Learned facts', 'Engineering records', 'Agent handoffs',
+  ]);
+  const preview = page.getByRole('figure', { name: /Project memory/ });
+  await preview.getByRole('button', { name: 'Event API', exact: true }).click();
+  await preview.getByRole('button', { name: /Hashing the raw event payload/ }).click();
+  await expect(preview.getByRole('heading', { name: 'Hashing the raw event payload' })).toBeVisible();
+  await expect(preview).toContainText('Access scoped to Event API');
+  await expect(preview.getByRole('button', { name: /Hashing the raw event payload/ })).toHaveAttribute('aria-pressed', 'true');
+  await preview.getByRole('button', { name: 'Build platform', exact: true }).click();
   await page.evaluate(() => window.scrollTo(0, 0));
   await page.screenshot({ path: info.outputPath('homepage-desktop.png'), fullPage: true });
   expect(requests.every((url) => url.startsWith(`${publicSite}/`) && !new URL(url).pathname.startsWith('/api'))).toBe(true);
@@ -31,10 +76,13 @@ test('mobile homepage fits the viewport and the main navigation is keyboard reac
   await page.goto(publicSite);
   await expect(page.getByRole('navigation', { name: 'Product navigation' })).toBeVisible();
   await expect(page.getByRole('heading', { level: 1 })).toBeVisible();
+  await expect(page.getByRole('figure', { name: 'Example memory flow' })).toBeVisible();
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
   await page.screenshot({ path: info.outputPath('homepage-mobile.png'), fullPage: true });
   await page.keyboard.press('Tab');
   await expect(page.getByRole('link', { name: 'Skip to content' })).toBeFocused();
+  await page.setViewportSize({ width: 768, height: 1024 });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(768);
   await page.setViewportSize({ width: 320, height: 720 });
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(320);
 });
@@ -113,8 +161,24 @@ test('registration validates inputs and a new account cannot access demo data', 
   await page.getByLabel('Password', { exact: true }).fill(password);
   await page.getByRole('button', { name: 'Log in' }).click();
   await expect(page).toHaveURL(/\/app\/workspaces$/);
-  await expect(page.getByText(email)).toBeVisible();
+  await expect(page.locator('.workspace-sidebar footer').getByText(email)).toBeVisible();
   await expect(page.getByText('You do not belong to any workspaces yet.')).toBeVisible();
   expect((await page.request.get('/api/projects/memora')).status()).toBe(403);
   expect(await page.evaluate(() => localStorage.length)).toBe(0);
+});
+
+test('signup sends the email-bound code and shows the server rejection', async ({ page }) => {
+  const code = `v1.1234567890.${'a'.repeat(64)}`;
+  await page.route('**/api/auth/me', route => route.fulfill({ status: 401, json: {} }));
+  await page.route('**/api/auth/register', route => {
+    expect(route.request().postDataJSON()).toMatchObject({ email: 'approved@example.com', signup_code: code });
+    return route.fulfill({ status: 403, json: { detail: 'Enter a valid signup code issued for this email address.' } });
+  });
+  await page.goto('/signup');
+  await page.getByLabel('Email').fill('approved@example.com');
+  await page.getByLabel('Password', { exact: true }).fill('fixture-password');
+  await page.getByLabel('Confirm password').fill('fixture-password');
+  await page.getByLabel('Signup code (if required)').fill(code);
+  await page.getByRole('button', { name: 'Create account' }).click();
+  await expect(page.getByRole('alert')).toHaveText('Enter a valid signup code issued for this email address.');
 });

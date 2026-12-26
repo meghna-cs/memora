@@ -42,7 +42,7 @@ Leave demo variables, Vault tokens, and the Geniffy account key out of the web s
        TO memora_web;
    GRANT SELECT ON public.alembic_version, public.project_credential TO memora_web;
    GRANT SELECT, INSERT ON public.project_mcp_token TO memora_web;
-   GRANT UPDATE (revoked_at, connected_at) ON public.project_mcp_token TO memora_web;
+   GRANT UPDATE (revoked_at, connected_at, tool_count, last_operation_at) ON public.project_mcp_token TO memora_web;
    ```
 
    Ensure the login can connect to the selected database. Keep DDL rights and ownership with the migrator. Verify the web role by running the post-deploy pilot flow.

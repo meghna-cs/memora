@@ -1,19 +1,21 @@
-import { useState } from 'react';
-import { Activity, ArrowRight, ArrowUpRight, BookOpen, Boxes, GitPullRequest, ShieldCheck, Network, Terminal, Database } from 'lucide-react';
+import { useContext, useState, type ReactNode } from 'react';
+import { Activity, ArrowRight, ArrowUpRight, BookOpen, Boxes, GitPullRequest, ShieldCheck, Terminal } from 'lucide-react';
 import { Link } from 'react-router-dom';
-import { date, label, refreshReviewOnReturn, send, useApi } from './api';
+import { date, label, queries, refreshReviewOnReturn, send, useApi, useMemoryApi, ProjectMemoryAvailability } from './api';
 import type { Benchmark, NativeResult, Project, Records, Retrievals, Status } from './api';
 import { ActionResult, Dialog, Feedback, Heading, NativeList, Panel, RecordList, StatusTag, useAction, values } from './components';
-import { dashboardPath } from './routes';
+import { useProjectPath, ProjectRouteContext, useProjectViewState } from './routes';
+import { ApiError } from './query-cache';
 
 const reviewUrl = 'https://geniffy.com/app/skills/review';
 
-export function Overview({ project, base }: { project: Project; base: string }) {
-  const records = useApi<Records>(`${base}/memories?limit=5&view=summary`);
-  const facts = useApi<NativeResult>(`${base}/facts`);
-  const handoffs = useApi<Records>(`${base}/handoffs`);
-  const activity = useApi<NativeResult>(`${base}/activity`);
-  const counts = useApi<{ categories: Record<string, number> }>(`${base}/analytics`);
+export function Overview({ project, base, memoryTools }: { project: Pick<Project, 'name'>; base: string; memoryTools?: ReactNode }) {
+  const projectPath = useProjectPath();
+  const records = useMemoryApi<Records>(`${base}/memories?limit=5&view=summary`);
+  const facts = useMemoryApi<NativeResult>(`${base}/facts`);
+  const handoffs = useMemoryApi<Records>(`${base}/handoffs`);
+  const activity = useMemoryApi<NativeResult>(`${base}/activity`);
+  const counts = useMemoryApi<{ categories: Record<string, number> }>(`${base}/analytics`);
   const retrieval = useApi<Retrievals>(`${base}/retrievals`);
   const trials = useApi<Benchmark[]>(`${base}/benchmarks`);
   const measurements = Array.isArray(trials.data) ? trials.data : [];
@@ -30,36 +32,34 @@ export function Overview({ project, base }: { project: Project; base: string }) 
     ['Verified fixes', counts.data?.categories?.VERIFIED_FIX, ShieldCheck], ['Completed handoffs · recent', completed, GitPullRequest],
   ] as const;
   return <>
-    <div className="command-hero">
-      <div className="hero-copy">
-        <div className="hero-space"><Boxes size={16} aria-hidden="true" />{project.name}</div>
-        <h1>Overview</h1>
-        <p>Give every coding session a head start. Recall verified fixes, past decisions, and the next step in a handoff.</p>
-        <Link className="button primary" to={dashboardPath('/memory?task=1')}><Terminal size={16} /> Start with project memory <ArrowRight size={15} /></Link>
+    <section className="overview-start" aria-labelledby="overview-heading">
+      <div>
+        {memoryTools ? <h2 id="overview-heading">Overview</h2> : <>
+          <p className="overview-context"><Boxes size={15} aria-hidden="true" />{project.name}</p>
+          <h1 id="overview-heading">Overview</h1>
+        </>}
+        <p>Recall the decisions, fixes, and handoffs behind your next task.</p>
       </div>
-      <div className="flow" aria-label="Agent A saves to Geniffy, then Agent B retrieves">
-        <div><span><Terminal size={20} /></span><strong>Agent A</strong><small>Save evidence</small></div>
-        <ArrowRight size={20} /><div className="flow-center"><span><Database size={23} /></span><strong>Geniffy</strong><small>Shared memory</small></div>
-        <ArrowRight size={20} /><div><span><Network size={20} /></span><strong>Agent B</strong><small>Recall and continue</small></div>
-      </div>
-    </div>
+      <Link className="button primary" to={projectPath('/memory?task=1')}><Terminal size={16} /> Start with project memory <ArrowRight size={15} /></Link>
+    </section>
     <div className="ledger-stats">{stats.map(([title, count, Icon]) => <div className="stat" key={title}>
       <span><Icon size={16} />{title}</span><strong>{count ?? '—'}</strong>
     </div>)}<div className="stat"><span><ShieldCheck size={16} />Failures avoided · latest pair</span>
       <strong>{recentPair ? Math.max(0, recentPair.difference) : '—'}</strong>
       {recentPair && <small>{recentPair.source}{recentPair.difference < 0 ? ` · ${-recentPair.difference} additional failures with memory` : ''}</small>}
     </div></div>
-    <div className="overview-grid">
+    <div className={memoryTools ? "overview-grid project-overview-grid" : "overview-grid"}>
       <div className="stack">
-      <Panel title="Recent engineering records" action={<Link className="panel-link" to={dashboardPath('/memory')}>View all <ArrowUpRight size={14} aria-hidden="true" /></Link>}>
+      <Panel title="Recent engineering records" action={<Link className="panel-link" to={projectPath('/memory')}>View all <ArrowUpRight size={14} aria-hidden="true" /></Link>}>
         <Feedback {...records} />{records.data && <RecordList items={records.data.items} />}
       </Panel>
-      <Panel title="Recent handoffs" action={<Link className="panel-link" to={dashboardPath('/handoffs')}>Open handoffs <ArrowUpRight size={14} aria-hidden="true" /></Link>}>
+      <Panel title="Recent handoffs" action={<Link className="panel-link" to={projectPath('/handoffs')}>Open handoffs <ArrowUpRight size={14} aria-hidden="true" /></Link>}>
         <Feedback {...handoffs} />{handoffs.data && <RecordList items={handoffs.data.items.slice(0, 4)} />}
       </Panel>
       </div>
       <div className="stack">
-      <Panel title="Retrieval activity" action={<Link className="panel-link" to={dashboardPath('/analytics')}>Analytics <ArrowUpRight size={14} aria-hidden="true" /></Link>}>
+      {memoryTools}
+      <Panel title="Retrieval activity" action={<Link className="panel-link" to={projectPath('/analytics')}>Analytics <ArrowUpRight size={14} aria-hidden="true" /></Link>}>
         <Feedback {...retrieval} empty={retrieval.data?.items.length === 0 ? 'No dashboard retrievals recorded.' : undefined} />
         <ul className="signal-list">{retrieval.data?.items.slice(0, 6).map((item) => <li key={item.id}>
           <Activity size={15} /><div><strong>{item.mode}</strong><small>{date(item.created_at)}</small></div>
@@ -122,51 +122,74 @@ export function Projects({ projects, select, status }: { projects: Project[]; se
   </>;
 }
 
-export function Review({ base }: { base: string }) {
-  const queue = useApi<NativeResult>(`${base}/review`);
-  const [tab, setTab] = useState<'queue' | 'decided'>('queue');
-  const decided = useApi<NativeResult>(tab === 'decided' ? `${base}/review/decided` : null);
+export function Review({ base, canDecide = false }: { base: string; canDecide?: boolean }) {
+  const hosted = Boolean(useContext(ProjectRouteContext));
+  const available = useContext(ProjectMemoryAvailability);
+  const queue = useMemoryApi<NativeResult>(`${base}/review`);
+  const [tab, setTab] = useProjectViewState<'queue' | 'findings' | 'decided'>('review-tab', 'queue');
+  const decided = useMemoryApi<NativeResult>(tab === 'decided' ? `${base}/review/decided` : null);
+  const findings = useMemoryApi<NativeResult>(tab === 'findings' ? `${base}/review/findings` : null);
   const [item, setItem] = useState<NonNullable<NativeResult['items']>[number]>();
-  const results = tab === 'queue' ? queue : decided;
-  const entries = tab === 'queue' ? queue.data?.items : decided.data?.findings;
+  const [providerDenied, setProviderDenied] = useState(false);
+  const decision = useAction();
+  const results = tab === 'queue' ? queue : tab === 'findings' ? findings : decided;
+  const entries = tab === 'queue' ? queue.data?.items : results.data?.findings;
+  const findingId = String(item?.id ?? '');
+  const decide = (action: 'approve' | 'reject' | 'reopen') => void decision.run(async () => {
+    try {
+      await send(`${base}/review/findings/${findingId}`, 'POST', { action });
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 409) setProviderDenied(true);
+      throw error;
+    }
+    queries.invalidate((path) => path === `${base}/review` || path.startsWith(`${base}/review/`));
+    setItem(undefined);
+  }, 'Review decision saved.');
   const evidenceTitle = item?.title || item?.statement || item?.text || item?.proposal || 'Review item';
   const evidenceText = [item?.summary, item?.statement, item?.text, item?.proposal].find((value) => value && value !== evidenceTitle);
   return <>
     <Heading title="Review Queue" subtitle="Inspect draft lessons and past decisions before agents reuse them."
-      action={<a className="button primary" href={reviewUrl} target="_blank" rel="noreferrer" onClick={() => refreshReviewOnReturn(base)}>Open Geniffy Review <ArrowRight size={15} /></a>} />
-    <div className="review-banner"><ShieldCheck size={20} /><div><strong>Review-first</strong><p>Authorized owners approve or reject draft lessons in Geniffy.</p></div>
+      action={!hosted && <a className="button primary" href={reviewUrl} target="_blank" rel="noreferrer" onClick={() => refreshReviewOnReturn(base)}>Open Geniffy Review <ArrowRight size={15} /></a>} />
+    <div className="review-banner"><ShieldCheck size={20} /><div><strong>Review-first</strong><p>{hosted ? "Review results are scoped to this project." : "Authorized owners approve or reject draft lessons in Geniffy."}</p></div>
       <StatusTag value={queue.data?.review_first === true ? 'enabled' : queue.data?.review_first === false ? 'off' : queue.loading ? 'checking' : 'unavailable'} />
     </div>
-    <Panel title={tab === 'queue' ? 'Geniffy queue' : 'Decided Geniffy findings'}>
-      <div className="actions tabs"><button className="button" aria-pressed={tab === 'queue'} onClick={() => setTab('queue')}>Queue and drafts</button>
+    <Panel title={tab === 'queue' ? 'Geniffy queue' : tab === 'findings' ? 'Open Geniffy findings' : 'Decided Geniffy findings'}>
+      <div className="actions tabs view-switcher" role="group" aria-label="Review views"><button className="button" aria-pressed={tab === 'queue'} onClick={() => setTab('queue')}>Queue and drafts</button>
+        {hosted && <button className="button" aria-pressed={tab === 'findings'} onClick={() => setTab('findings')}>Open findings</button>}
         <button className="button" aria-pressed={tab === 'decided'} onClick={() => setTab('decided')}>Approved and rejected findings</button></div>
-      {tab === 'queue' && queue.data && <p className="muted">Waiting: {queue.data.waiting ?? '—'} · Drafts: {queue.data.drafts ?? '—'}</p>}
+      {tab === 'queue' && queue.data && <dl className="review-counts"><div><dt>Waiting</dt><dd>{queue.data.waiting ?? '—'}</dd></div><div><dt>Drafts</dt><dd>{queue.data.drafts ?? '—'}</dd></div></dl>}
       <Feedback {...results} empty={entries?.length === 0 ? tab === 'queue' ? 'No items are waiting for review.' : 'There are no review decisions yet.' : undefined} />
-      <ul className="records">{entries?.map((entry, index) => <li className="native-row" key={entry.id ?? index}>
+      <ul className="records">{entries?.map((entry, index) => <li className="native-row review-row" key={entry.id ?? index}>
         <strong>{entry.title || entry.statement || entry.text || entry.proposal || `Review item ${entry.id ?? index + 1}`}</strong>
         <StatusTag value={entry.decision || entry.status || (tab === 'queue' ? 'queued' : 'decided')} />
         <button className="button small" onClick={() => setItem(entry)}>Inspect</button>
       </li>)}</ul>
     </Panel>
+    {!item && <ActionResult {...decision} />}
     {item && <Dialog title="Geniffy evidence" close={() => setItem(undefined)}>
       <div className="review-evidence">
         <h3>{evidenceTitle}</h3>
         <StatusTag value={item.decision || item.status || 'unknown'} />
         {evidenceText && <p>{evidenceText}</p>}
         <details className="disclosure"><summary>View Geniffy response</summary><pre className="output">{JSON.stringify(item, null, 2)}</pre></details>
+        {available && canDecide && tab !== 'queue' && /^\d+$/.test(findingId) &&
+          (providerDenied ? <p className="muted">Review decisions are unavailable for this project credential.</p> :
+            <div className="actions">{(tab === 'decided' ? ['reopen'] as const : ['approve', 'reject'] as const).map((action) =>
+              <button key={action} className="button" disabled={decision.pending} onClick={() => decide(action)}>{label(action)}</button>)}</div>)}
+        <ActionResult {...decision} />
       </div>
     </Dialog>}
   </>;
 }
 
 export function Analytics({ base }: { base: string }) {
-  const stats = useApi<{ categories: { [key: string]: number | null } }>(`${base}/analytics`);
+  const stats = useMemoryApi<{ categories: { [key: string]: number | null } }>(`${base}/analytics`);
   const benchmark = useApi<Benchmark[]>(`${base}/benchmarks`);
   const action = useAction();
   const [manual, setManual] = useState(false);
   const telemetry = useApi<Retrievals>(`${base}/retrievals`);
-  const handoffs = useApi<Records>(`${base}/handoffs`);
-  const [measurement, setMeasurement] = useState<'all' | Benchmark['measurement_source']>('all');
+  const handoffs = useMemoryApi<Records>(`${base}/handoffs`);
+  const [measurement, setMeasurement] = useProjectViewState<'all' | Benchmark['measurement_source']>('analytics-measurement', 'all');
   const completed = handoffs.data?.items.filter((item) => item.handoff?.status === 'completed').length;
   const display = (benchmark.data ?? []).filter((item) => measurement === 'all' || measurement === item.measurement_source);
   const pair = display.flatMap((off) => {

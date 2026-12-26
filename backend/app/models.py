@@ -1,6 +1,7 @@
 from datetime import datetime, timezone
 from enum import StrEnum
 from typing import Annotated, Literal
+from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 from sqlalchemy import (
@@ -169,9 +170,45 @@ class WorkspaceProject(Base):
     archived_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     provider_space: Mapped[str] = mapped_column(String(42), unique=True)
     provider_status: Mapped[str] = mapped_column(String(32))
+    provider_account_binding: Mapped[str | None] = mapped_column(Uuid(as_uuid=False))
 
 
 ACTIVE_PROVISIONING = "status IN ('queued', 'running', 'verifying', 'retryable_failure', 'operator_review')"
+
+
+class WorkspaceProjectGrant(Base):
+    __tablename__ = "workspace_project_grant"
+
+    project_id: Mapped[str] = mapped_column(ForeignKey("workspace_project.id", ondelete="CASCADE"), primary_key=True)
+    membership_id: Mapped[str] = mapped_column(
+        ForeignKey("workspace_membership.id", ondelete="CASCADE"), primary_key=True, index=True)
+
+
+class WorkspaceBenchmark(Base):
+    __tablename__ = "workspace_benchmark"
+    __table_args__ = (
+        UniqueConstraint("project_id", "trial", "condition"),
+        CheckConstraint("condition IN ('off', 'on')", name="condition_allowed"),
+    )
+
+    id: Mapped[str] = mapped_column(Uuid(as_uuid=False), primary_key=True, default=lambda: str(uuid4()))
+    project_id: Mapped[str] = mapped_column(ForeignKey("workspace_project.id", ondelete="CASCADE"))
+    trial: Mapped[str]
+    condition: Mapped[str]
+    measurements: Mapped[dict] = mapped_column(JSON)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class WorkspaceRetrieval(Base):
+    __tablename__ = "workspace_retrieval"
+    __table_args__ = (Index("ix_workspace_retrieval_project_created", "project_id", "created_at"),)
+
+    id: Mapped[str] = mapped_column(Uuid(as_uuid=False), primary_key=True, default=lambda: str(uuid4()))
+    project_id: Mapped[str] = mapped_column(ForeignKey("workspace_project.id", ondelete="CASCADE"))
+    mode: Mapped[str]
+    milliseconds: Mapped[int]
+    succeeded: Mapped[bool]
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 
 
 class ProvisioningJob(Base):
@@ -252,6 +289,9 @@ class ProjectMcpToken(Base):
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     connected_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    agent: Mapped[str | None] = mapped_column(String(16))
+    tool_count: Mapped[int | None]
+    last_operation_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class Input(BaseModel):
@@ -353,3 +393,22 @@ class BenchmarkInput(Input):
     tool_calls: int | None = Field(default=None, ge=0, le=100000)
     completed: bool
     notes: str = Field(default="", max_length=1200)
+
+class AgentConnection(Base):
+    __tablename__ = "agent_connection"
+    id: Mapped[str] = mapped_column(Uuid(as_uuid=False), primary_key=True)
+    user_id: Mapped[str] = mapped_column(ForeignKey("app_user.id", ondelete="CASCADE"), index=True)
+    token_digest: Mapped[str] = mapped_column(String(64))
+    agent: Mapped[str] = mapped_column(String(16))
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    connected_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    tool_count: Mapped[int | None]
+    last_operation_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class AgentProjectGrant(Base):
+    __tablename__ = "agent_project_grant"
+    connection_id: Mapped[str] = mapped_column(ForeignKey("agent_connection.id", ondelete="CASCADE"), primary_key=True)
+    project_id: Mapped[str] = mapped_column(ForeignKey("workspace_project.id", ondelete="CASCADE"), primary_key=True)
+    membership_id: Mapped[str] = mapped_column(ForeignKey("workspace_membership.id", ondelete="CASCADE"), index=True)

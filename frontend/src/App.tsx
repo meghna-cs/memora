@@ -44,8 +44,9 @@ export function App({ account }: { account: DashboardAccount }) {
   return <QueryContext.Provider value={{ spaces, access }}><div className="shell">
     <a className="skip-link" href="#workspace-content">Skip to content</a>
     <aside className="sidebar">
-      <Link className="brand" to={dashboardPath()}><span className="brand-icon"><Network size={22} /></span><div>MEMORA<small>Engineering Memory</small></div></Link>
+      <Link className="brand" to="/" aria-label="MEMORA home"><span className="brand-icon"><Network size={22} /></span><div>MEMORA<small>Engineering Memory</small></div></Link>
       <nav aria-label="Main navigation">{nav.map(([path, name, Icon]) => <NavLink end={!path} key={path} to={dashboardPath(path)}><Icon size={17} />{name}</NavLink>)}
+        <Link to="/app/agent-connections">Agent Connections</Link>
         <Link to={workspacePath()}><Layers3 size={17} /> Workspaces</Link>
       </nav>
       <footer><div className="sidebar-connection"><span className={`dot ${connected ? 'online' : ''}`} />{connection.loading ? 'Checking Geniffy' : connected ? 'Geniffy connected' : 'Geniffy unavailable'}</div><small className="sidebar-space">{project?.space}</small>

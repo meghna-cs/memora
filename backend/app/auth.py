@@ -1,16 +1,18 @@
 import hashlib
+import hmac
 import re
 from datetime import timedelta
 from secrets import token_urlsafe
 from threading import Lock
-from time import monotonic
+from time import monotonic, time
 from typing import Annotated
 from uuid import uuid4
+from urllib.parse import urlsplit
 
 from argon2 import PasswordHasher
 from argon2.exceptions import InvalidHashError, VerificationError
 from fastapi import APIRouter, HTTPException, Request, Response
-from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, SecretStr, TypeAdapter, field_validator
 from sqlalchemy import delete, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -19,6 +21,20 @@ from .models import User, UserSession, utc_now
 
 SESSION_SECONDS = 12 * 60 * 60
 TOKEN = re.compile(r"[A-Za-z0-9_-]{43}")
+SIGNUP_CODE = re.compile(r"v1\.([0-9]{1,12})\.([a-f0-9]{64})")
+SIGNUP_CODE_SECONDS = 7 * 24 * 60 * 60
+
+
+def signup_signature(key: str, email: str, expires: int) -> str:
+    return hmac.digest(key.encode(), f"memora:signup:v1:{expires}:{email}".encode(), "sha256").hex()
+
+
+def issue_signup_code(key: str, email: str, *, lifetime_seconds: int = 86400) -> str:
+    if not re.fullmatch(r"[A-Za-z0-9_-]{43,128}", key) or not 0 < lifetime_seconds <= SIGNUP_CODE_SECONDS:
+        raise ValueError("A valid signup key and lifetime of up to seven days are required.")
+    email = TypeAdapter(EmailStr).validate_python(email).casefold()
+    expires = int(time()) + lifetime_seconds
+    return f"v1.{expires}.{signup_signature(key, email, expires)}"
 
 
 class Credentials(BaseModel):
@@ -38,6 +54,7 @@ class Credentials(BaseModel):
 
 class Registration(Credentials):
     password: Annotated[str, Field(min_length=12, max_length=128, repr=False)]
+    signup_code: Annotated[SecretStr | None, Field(repr=False, max_length=80)] = None
 
 
 class SessionIdentity(BaseModel):
@@ -78,6 +95,24 @@ class Authentication:
         self.hasher = PasswordHasher()
         self.dummy_hash = self.hasher.hash(token_urlsafe(32))
         self.rate_limit = AuthRateLimit()
+        self.signup_key = settings.signup_key
+        self.hosted_signup = settings.web_dist is not None and urlsplit(settings.frontend_origin).hostname not in {
+            "localhost", "127.0.0.1", "::1",
+        }
+
+    def check_signup(self, data: Registration):
+        key = self.signup_key.get_secret_value()
+        if not key:
+            if self.hosted_signup:
+                raise HTTPException(403, "Registration is closed. Contact the MEMORA operator for access.")
+            return
+        match = SIGNUP_CODE.fullmatch(data.signup_code.get_secret_value()) if data.signup_code else None
+        if match:
+            expires = int(match[1])
+            if (0 < expires - int(time()) <= SIGNUP_CODE_SECONDS
+                    and hmac.compare_digest(match[2], signup_signature(key, data.email, expires))):
+                return
+        raise HTTPException(403, "Enter a valid signup code issued for this email address.")
 
     def session_hash(self, request):
         token = request.cookies.get(self.cookie, "")
@@ -110,6 +145,7 @@ class Authentication:
         @router.post("/register", status_code=202)
         def register(data: Registration, request: Request):
             self.rate_limit.check(request, "register", 8)
+            self.check_signup(data)
             with Session(self.engine) as db:
                 db.add(User(id=str(uuid4()), email=data.email, password_hash=self.hasher.hash(data.password)))
                 try:

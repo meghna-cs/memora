@@ -6,6 +6,8 @@ For hosted setup, the [deployment guide](docs/deployment.md) covers the same-ori
 
 ## Get started from a fresh clone
 
+To exercise the hosted workspace dashboard and its production Docker build on this machine, use the [isolated local PostgreSQL setup](docs/local-release-testing.md). It runs both the backend and frontend without using your existing database or Geniffy credentials.
+
 Install Git, Python 3.12 or later, and Node.js 22.9 or later with npm. The project has also been tested with Python 3.11.9 on Windows.
 
 ```sh

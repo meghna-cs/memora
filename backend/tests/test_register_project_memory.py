@@ -93,7 +93,7 @@ def test_registration_reports_verification_failure_without_writes(monkeypatch, c
     key = "gnf_live_offline_fixture"
     project_id = UUID(ARGS[ARGS.index("--project") + 1])
     space = f"memora-wp-{project_id.hex}"
-    project = SimpleNamespace(id=str(project_id), provider_space=space)
+    project = SimpleNamespace(id=str(project_id), provider_space=space, provider_account_binding=None)
     job = SimpleNamespace(target_space=space, status="queued", phase="materialize", attempt_number=0,
                           attempt_id=None, lease_token=None, started_at=None, completed_at=None)
     connection = Mock()

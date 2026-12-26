@@ -1,29 +1,32 @@
-import { useState } from 'react';
+import { useContext, useState } from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { Plus, Search, ArrowRight, GitPullRequest } from 'lucide-react';
-import { categories, date, label, send, useApi } from './api';
+import { categories, date, label, recallItems, send, useMemoryApi, ProjectMemoryAvailability } from './api';
 import type { Handoff, NativeResult, RecordItem, Records } from './api';
 import { ActionResult, Dialog, Feedback, Heading, NativeList, Panel, RecordList, StatusTag, lines, useAction, values } from './components';
-import { dashboardPath } from './routes';
+import { useProjectPath, useProjectViewState } from './routes';
 
-export function Explorer({ base }: { base: string }) {
+export function Explorer({ base, section }: { base: string; section?: 'records' | 'learned' }) {
+  const projectPath = useProjectPath();
+  const available = useContext(ProjectMemoryAvailability);
   const [route] = useSearchParams();
-  const [category, setCategory] = useState('');
+  const view = section ?? 'explorer';
+  const [category, setCategory] = useProjectViewState<string>(view + '-category', '');
   const [query, setQuery] = useState('');
   const [agent, setAgent] = useState('');
-  const [since, setSince] = useState('');
-  const [confidence, setConfidence] = useState('');
-  const [learning, setLearning] = useState('');
-  const [factStatus, setFactStatus] = useState('');
-  const [mode, setMode] = useState<'records' | 'learned'>('records');
+  const [since, setSince] = useProjectViewState<string>(view + '-since', '');
+  const [confidence, setConfidence] = useProjectViewState<string>(view + '-confidence', '');
+  const [learning, setLearning] = useProjectViewState<string>(view + '-learning', '');
+  const [factStatus, setFactStatus] = useProjectViewState<string>(view + '-factStatus', '');
+  const [mode, setMode] = useProjectViewState<'records' | 'learned'>(view + '-mode', section ?? 'records');
   const [cursor, setCursor] = useState(0);
   const [showForm, setShowForm] = useState(false);
   const [agentFilter, setAgentFilter] = useState('');
-  const params = new URLSearchParams({ cursor: String(cursor) });
+  const params = new URLSearchParams({ cursor: String(cursor), view: 'full' });
   if (category) params.set('category', category);
   if (agentFilter) params.set('agent', agentFilter);
-  const records = useApi<Records>(mode === 'records' ? `${base}/memories?${params}` : null);
-  const facts = useApi<NativeResult>(mode === 'learned' ? `${base}/facts?cursor=${cursor}` : null);
+  const records = useMemoryApi<Records>(mode === 'records' ? `${base}/memories?${params}` : null);
+  const facts = useMemoryApi<NativeResult>(mode === 'learned' ? `${base}/facts?cursor=${cursor}` : null);
   const next = mode === 'learned' ? facts.data?.next : records.data?.next;
   const textFilter = query.trim().toLowerCase();
   const filtered = records.data?.items.filter((item) =>
@@ -33,18 +36,18 @@ export function Explorer({ base }: { base: string }) {
     && (!confidence || (item.confidence != null && item.confidence >= Number(confidence))),
   );
   return <>
-    <Heading title="Memory Explorer" subtitle="Browse engineering records and the facts Geniffy learned from this project."
-      action={<button className="button primary" onClick={() => setShowForm(!showForm)}><Plus size={17} />{showForm ? 'Close form' : 'Add record'}</button>} />
-    {showForm && <RecordForm base={base} />}
-    <Recall base={base} startTask={route.get('task') === '1'} />
+    <Heading title={section === "records" ? "Engineering Records" : section === "learned" ? "Learned Facts" : "Memory Explorer"} subtitle="Browse engineering records and the facts Geniffy learned from this project."
+      action={section !== "learned" && <button className="button primary" disabled={!available} onClick={() => setShowForm(!showForm)}><Plus size={17} />{showForm ? 'Close form' : 'Add record'}</button>} />
+    {available && showForm && <RecordForm base={base} />}
+    {!section && <Recall base={base} startTask={route.get('task') === '1'} />}
     <Panel title="Project memory">
-      <div className="actions tabs">
+      {!section && <div className="actions tabs view-switcher" role="group" aria-label="Memory views">
         <button className="button" aria-pressed={mode === 'records'} onClick={() => { setMode('records'); setCursor(0); }}>Structured records</button>
         <button className="button" aria-pressed={mode === 'learned'} onClick={() => { setMode('learned'); setCursor(0); }}>Learned facts</button>
-        <Link className="panel-link" to={dashboardPath('/review')}>Review Queue <ArrowRight size={14} aria-hidden="true" /></Link>
-      </div>
+        <Link className="panel-link" to={projectPath('/review')}>Review Queue <ArrowRight size={14} aria-hidden="true" /></Link>
+      </div>}
       {mode === 'records' ? <>
-        <div className="filters">
+        <div className="filters record-filters">
           <label>Type<select value={category} onChange={(event) => { setCategory(event.target.value); setCursor(0); }}>
             <option value="">All categories</option>{categories.map((item) => <option key={item} value={item}>{label(item)}</option>)}
           </select></label>
@@ -78,70 +81,79 @@ export function Explorer({ base }: { base: string }) {
   </>;
 }
 
-function Recall({ base, startTask }: { base: string; startTask: boolean }) {
+export function Recall({ base, startTask = false }: { base: string; startTask?: boolean }) {
+  const available = useContext(ProjectMemoryAvailability);
+  const [mode, setMode] = useProjectViewState<string>(startTask ? 'briefing-mode' : 'recall-mode', startTask ? 'briefing' : 'search');
   const action = useAction();
   const [result, setResult] = useState<NativeResult>();
   return <Panel title={startTask ? 'Start a task with a briefing' : 'Search shared knowledge'}>
-    <form className="action-form" onSubmit={(event) => {
+    <form className="action-form recall-form" onSubmit={(event) => {
       const d = values(event);
+      if (!available) return;
       setResult(undefined);
       void action.run(async () => setResult(await send<NativeResult>(`${base}/${d.mode}`, 'POST', { cue: d.cue })));
     }}>
       <label className="grow">Task or error<input name="cue" autoFocus={startTask} required maxLength={2000} placeholder="What already failed while fixing asset resolution?" /></label>
-      <label>Recall mode<select name="mode" defaultValue={startTask ? 'briefing' : 'search'}><option value="search">Search</option><option value="dead-ends">Dead-End Firewall</option>
+      <label>Recall mode<select name="mode" value={mode} onChange={(event) => setMode(event.target.value)}><option value="search">Search</option><option value="dead-ends">Dead-End Firewall</option>
         <option value="briefing">Briefing</option><option value="context">RepoMentor context</option></select></label>
-      <button className="button primary" disabled={action.pending}><Search size={15} />{action.pending ? 'Searching' : 'Retrieve'}</button>
+      <button className="button primary" disabled={!available || action.pending}><Search size={15} />{action.pending ? 'Searching' : 'Retrieve'}</button>
     </form><ActionResult {...action} />
-    {result && (result.context || result.briefing ? <pre className="output">{result.context || result.briefing}</pre>
+    {available && result && (result.context || result.briefing ? <pre className="output recall-briefing">{result.context || result.briefing}</pre>
       : result.skills ? <>
-        {Boolean(result.attempts?.length || result.memories?.length) && <p className="feedback error" role="status">Geniffy found previous failures. Check their evidence before repeating an approach.</p>}
-        <NativeList items={[...(result.memories ?? []), ...(result.attempts ?? []), ...result.skills]} empty="Geniffy found no matching failures or verified skills." />
-      </> : <NativeList items={[...(result.memories ?? []), ...(result.saved ?? [])]} empty="No matching facts or saved notes returned." factLinks />)}
+        {Boolean(result.attempts?.length || recallItems(result).length) && <p className="feedback error" role="status">Geniffy found previous failures. Check their evidence before repeating an approach.</p>}
+        <NativeList items={[...recallItems(result), ...(result.attempts ?? []), ...result.skills]} empty="Geniffy found no matching failures or verified skills." />
+      </> : <NativeList items={recallItems(result)} empty="No matching facts or saved notes returned." factLinks />)}
   </Panel>;
 }
 
-function RecordForm({ base }: { base: string }) {
+function RecordForm({ base, record, finished }: { base: string; record?: RecordItem; finished?: (saved: RecordItem) => void }) {
   const action = useAction();
-  const [kind, setKind] = useState('PROJECT_CONTEXT');
+  const [kind, setKind] = useState<string>(record?.type ?? 'PROJECT_CONTEXT');
   const prompt = kind === 'ARCHITECTURE' || kind === 'DECISION' ? 'Context, decision, alternatives, trade-offs, consequences'
     : kind === 'INCIDENT' ? 'Symptom, component, investigation, root cause, resolution, prevention'
       : kind === 'FAILED_APPROACH' ? 'Related issue, attempted approach, why it failed, verified alternative' : 'Engineering context and reasoning';
-  return <Panel title="Submit an engineering record"><form className="form" onSubmit={(event) => {
+  return <Panel title={record ? 'Edit engineering record' : 'Submit an engineering record'}><form className="form" onSubmit={(event) => {
     const form = event.currentTarget; const d = values(event);
     void action.run(async () => {
-      await send(`${base}/memories`, 'POST', { ...d, confidence: d.confidence === '' ? null : Number(d.confidence), related_memories: lines(d.related_memories) });
-      form.reset();
+      const path = record ? `${base}/memories/${encodeURIComponent(record.id)}` : `${base}/memories`;
+      const saved = await send<RecordItem>(path, record ? 'PATCH' : 'POST', {
+        ...d, type: kind, confidence: d.confidence === '' ? null : Number(d.confidence), related_memories: lines(d.related_memories),
+      });
+      if (finished) finished(saved);
+      else form.reset();
     }, 'Geniffy accepted the record. Check its learning status in Memory Explorer.');
   }}>
-    <div className="form-row"><label>Category<select name="type" value={kind} onChange={(event) => setKind(event.target.value)}>
+    <div className="form-row"><label>Category<select name="type" disabled={Boolean(record)} value={kind} onChange={(event) => setKind(event.target.value)}>
       {categories.filter((item) => item !== 'HANDOFF').map((item) => <option key={item} value={item}>{label(item)}</option>)}
-    </select></label><label>Title<input name="title" maxLength={200} required /></label></div>
-    <label>Summary<textarea name="summary" maxLength={1200} required /></label>
-    <label>Details<textarea name="details" maxLength={4000} placeholder={prompt} /></label>
-    <label>Evidence<textarea name="evidence" maxLength={2000} required={kind === 'VERIFIED_FIX' || kind === 'FAILED_APPROACH'} /></label>
-    <div className="form-row"><label>Source agent<input name="source_agent" maxLength={200} required /></label>
-      <label>Source session<input name="source_session" maxLength={200} /></label></div>
-    <div className="form-row"><label>File or issue reference<input name="source_reference" maxLength={500} /></label>
-      <label>Confidence (optional)<input name="confidence" type="number" min="0" max="1" step=".01" /></label></div>
-    <label>Related source IDs, one per line<textarea name="related_memories" rows={2} /></label>
-    <button className="button primary" disabled={action.pending}>Submit to Geniffy</button><ActionResult {...action} />
+    </select></label><label>Title<input name="title" defaultValue={record?.title} maxLength={200} required /></label></div>
+    <label>Summary<textarea name="summary" defaultValue={record?.summary} maxLength={1200} required /></label>
+    <label>Details<textarea name="details" defaultValue={record?.details} maxLength={4000} placeholder={prompt} /></label>
+    <label>Evidence<textarea name="evidence" defaultValue={record?.evidence} maxLength={2000} required={kind === 'VERIFIED_FIX' || kind === 'FAILED_APPROACH'} /></label>
+    <div className="form-row"><label>Source agent<input name="source_agent" defaultValue={record?.source_agent} readOnly={Boolean(record)} maxLength={200} required /></label>
+      <label>Source session<input name="source_session" defaultValue={record?.source_session} maxLength={200} /></label></div>
+    <div className="form-row"><label>File or issue reference<input name="source_reference" defaultValue={record?.source_reference} maxLength={500} /></label>
+      <label>Confidence (optional)<input name="confidence" defaultValue={record?.confidence} type="number" min="0" max="1" step=".01" /></label></div>
+    <label>Related source IDs, one per line<textarea name="related_memories" defaultValue={record?.related_memories?.join('\n')} rows={2} /></label>
+    <button className="button primary" disabled={action.pending}>{record ? 'Save in Geniffy' : 'Submit to Geniffy'}</button><ActionResult {...action} />
   </form></Panel>;
 }
 
 export function Handoffs({ base }: { base: string }) {
+  const available = useContext(ProjectMemoryAvailability);
+  const projectPath = useProjectPath();
   const [cursor, setCursor] = useState(0);
   const [showForm, setShowForm] = useState(false);
-  const handoffs = useApi<Records>(`${base}/handoffs?cursor=${cursor}`);
+  const handoffs = useMemoryApi<Records>(`${base}/handoffs?cursor=${cursor}`);
   return <>
     <Heading title="Agent Handoffs" subtitle="Keep track of completed work, blockers, and the next task a fresh agent can pick up."
-      action={<button className="button primary" onClick={() => setShowForm(!showForm)}><Plus size={17} />{showForm ? 'Close form' : 'New handoff'}</button>} />
-    {showForm && <Dialog title="New agent handoff" close={() => setShowForm(false)}><HandoffForm path={`${base}/handoffs`} finished={() => setShowForm(false)} /></Dialog>}
+      action={<button className="button primary" disabled={!available} onClick={() => setShowForm(!showForm)}><Plus size={17} />{showForm ? 'Close form' : 'New handoff'}</button>} />
+    {available && showForm && <Dialog title="New agent handoff" close={() => setShowForm(false)}><HandoffForm path={`${base}/handoffs`} finished={() => setShowForm(false)} /></Dialog>}
     <Panel title="Shared handoffs" description="Open a handoff to see what changed, what’s blocked, and what to do next.">
       <Feedback {...handoffs} empty={handoffs.data?.items.length === 0 ? 'No handoffs have been recorded for this project.' : undefined} />
-      <ul className="handoff-rows">{handoffs.data?.items.map((item) => <li key={item.id}>
-        <Link to={dashboardPath(`/handoffs/${item.id}`)}><GitPullRequest size={18} /><div><strong>{item.title}</strong>
+      <ul className="handoff-rows" aria-label="Project handoffs">{handoffs.data?.items.map((item) => <li key={item.id}>
+        <Link to={projectPath(`/handoffs/${item.id}`)}><GitPullRequest size={18} /><div><strong>{item.title}</strong>
           <p>{item.source_agent} <ArrowRight size={12} /> {item.handoff?.receiving_agent || 'Unassigned'}</p>
-          <small>{item.handoff?.next_steps[0] || item.handoff?.completed.at(-1) || 'Open task details'}</small></div>
+          <small>{item.handoff?.next_steps[0] ? <>Next · {item.handoff.next_steps[0]}</> : item.handoff?.completed.at(-1) || 'Open task details'}</small></div>
           <StatusTag value={item.handoff?.status} /></Link>
       </li>)}</ul>
       <div className="actions">{cursor > 0 && <button className="button small" onClick={() => setCursor(0)}>First page</button>}
@@ -180,18 +192,21 @@ function HandoffForm({ path, previous, finished }: { path: string; previous?: Ha
 }
 
 export function MemoryDetail({ base }: { base: string }) {
+  const projectPath = useProjectPath();
   const { id } = useParams();
   const path = `${base}/memories/${encodeURIComponent(id ?? '')}`;
-  const state = useApi<RecordItem>(path);
+  const state = useMemoryApi<RecordItem>(path);
   const action = useAction();
   const [remove, setRemove] = useState(false);
   const [editHandoff, setEditHandoff] = useState(false);
+  const [editRecord, setEditRecord] = useState(false);
   const navigate = useNavigate();
   const item = state.data;
   if (!item) return <Feedback {...state} />;
   return <>
     <Heading title={item.title} subtitle={`${label(item.type)} · ${item.source_agent} · ${date(item.created_at)}`}
-      action={item.handoff && <button className="button primary" onClick={() => setEditHandoff(true)}>Update handoff</button>} />
+      action={item.handoff ? <button className="button primary" onClick={() => setEditHandoff(true)}>Update handoff</button>
+        : !item.workflow && !item.source_text_unavailable && <button className="button primary" onClick={() => setEditRecord(true)}>Edit record</button>} />
     {item.handoff && <Panel title="Transfer briefing"><div className="handoff-banner">
       <div><small>Source agent</small><strong>{item.source_agent}</strong></div><ArrowRight size={18} />
       <div><small>Receiving agent</small><strong>{item.handoff.receiving_agent || 'Unassigned'}</strong></div>
@@ -213,7 +228,7 @@ export function MemoryDetail({ base }: { base: string }) {
       <dl className="kv"><dt>Geniffy source</dt><dd>{item.id}</dd><dt>Learning status</dt><dd>{label(item.learning_status)}</dd>
         <dt>Review</dt><dd>Engineering source note</dd><dt>Source session</dt><dd>{item.source_session || 'Unavailable'}</dd>
         <dt>Reference</dt><dd>{item.source_reference || 'Unavailable'}</dd><dt>Confidence</dt><dd>{item.confidence ?? 'Unavailable'}</dd></dl>
-      <div className="actions">{item.related_memories?.map((ref) => <Link key={ref} to={dashboardPath(`/memory/${ref}`)}>{ref}</Link>)}</div>
+      <div className="actions">{item.related_memories?.map((ref) => <Link key={ref} to={projectPath(`/memory/${ref}`)}>{ref}</Link>)}</div>
       {item.attributions && <ul className="records">{item.attributions.map((source, index) => <li className="native-row" key={index}>
         <strong>{source.source_agent}</strong><span className="muted">{[source.source_session, source.source_reference].filter(Boolean).join(' · ')}</span>
         {source.evidence && <p>{source.evidence}</p>}
@@ -224,20 +239,27 @@ export function MemoryDetail({ base }: { base: string }) {
       <p>Geniffy will remove this source and knowledge learned solely from it.</p>
       <div className="actions"><button className="button" onClick={() => setRemove(false)}>Cancel</button>
         <button className="button danger" disabled={action.pending} onClick={() => void action.run(async () => {
-          await send(path, 'DELETE'); navigate(dashboardPath(item.handoff ? '/handoffs' : '/memory'));
+          await send(path, 'DELETE'); navigate(projectPath(item.handoff ? '/handoffs' : '/memory'));
         })}>Confirm source deletion</button></div><ActionResult {...action} />
     </Dialog>}
     {item.handoff && editHandoff && <Dialog title="Update handoff" close={() => setEditHandoff(false)}>
       <HandoffForm key={item.updated_at} path={`${base}/handoffs/${item.id}`} previous={item.handoff}
         finished={() => setEditHandoff(false)} />
     </Dialog>}
+    {editRecord && <Dialog title="Edit record" close={() => setEditRecord(false)}>
+      <RecordForm base={base} record={item} finished={(saved) => {
+        setEditRecord(false);
+        if (saved.id !== item.id) navigate(projectPath(`/memory/${saved.id}`), { replace: true });
+      }} />
+    </Dialog>}
   </>;
 }
 
 export function FactDetail({ base }: { base: string }) {
+  const projectPath = useProjectPath();
   const { id } = useParams();
   const path = `${base}/facts/${encodeURIComponent(id ?? '')}`;
-  const fact = useApi<Record<string, unknown>>(path);
+  const fact = useMemoryApi<Record<string, unknown>>(path);
   const action = useAction();
   const [remove, setRemove] = useState(false);
   const navigate = useNavigate();
@@ -256,7 +278,7 @@ export function FactDetail({ base }: { base: string }) {
     {remove && <Dialog title="Forget learned fact?" close={() => setRemove(false)}>
       <p>Geniffy will remove this learned fact. Its source is managed separately.</p>
       <div className="actions"><button className="button" onClick={() => setRemove(false)}>Cancel</button>
-        <button className="button danger" disabled={action.pending} onClick={() => void action.run(async () => { await send(path, 'DELETE'); navigate(dashboardPath('/memory')); })}>Confirm forget</button></div>
+        <button className="button danger" disabled={action.pending} onClick={() => void action.run(async () => { await send(path, 'DELETE'); navigate(projectPath('/memory')); })}>Confirm forget</button></div>
       <ActionResult {...action} />
     </Dialog>}
   </>;

@@ -31,7 +31,7 @@ function ProtectedDashboard({ workspaces = false }: { workspaces?: boolean }) {
   };
   const action = <button className="button small" type="button" disabled={signingOut}
     onClick={() => void logout()}>{signingOut ? 'Signing out…' : 'Sign out'}</button>;
-  const account = { email: auth.user.email, action, error: logoutError };
+  const account = { email: auth.user.email, action, error: logoutError || auth.error };
 
   if (!workspaces && !auth.user.demo_access) return location.pathname.replace(/\/+$/, '') === dashboardPath()
     ? <Navigate to={workspacePath()} replace /> : <PublicUnavailable account={account} />;
@@ -51,9 +51,10 @@ export function Site() {
       <Route path="signup" element={<AccountPage key="signup" mode="signup" />} />
       <Route path="invitations/accept" element={<InvitationPage mode="accept" />} />
       <Route path="invitations/decline" element={<InvitationPage mode="decline" />} />
+      <Route path="app/agent-connections" element={<ProtectedDashboard workspaces />} />
       <Route path="app/workspaces/:workspaceId?" element={<ProtectedDashboard workspaces />} />
       <Route path="app/workspaces/:workspaceId/members" element={<ProtectedDashboard workspaces />} />
-      <Route path="app/workspaces/:workspaceId/projects/:projectId" element={<ProtectedDashboard workspaces />} />
+      <Route path="app/workspaces/:workspaceId/projects/:projectId/*" element={<ProtectedDashboard workspaces />} />
       <Route path="app/*" element={<ProtectedDashboard />} />
     </Route>
     <Route path="*" element={<PublicUnavailable />} />
