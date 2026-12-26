@@ -6,11 +6,6 @@ export interface QueryState<T> {
   refreshing?: boolean;
 }
 
-export interface QueryPolicy {
-  staleMs: number;
-  expireMs: number;
-}
-
 export interface QueryAccess {
   userId: string;
   workspaceId?: string;
@@ -34,10 +29,8 @@ interface Entry {
   path: string;
   scope: string;
   state: QueryState<unknown>;
-  updatedAt: number | null;
   invalidated?: boolean;
   generation: number;
-  policy: QueryPolicy;
   listeners: Set<Listener>;
   load?: Loader;
   flight?: Promise<void>;
@@ -59,13 +52,12 @@ export function normalizeQuery(path: string) {
   return url.pathname + url.search;
 }
 
-export const defaultPolicy: QueryPolicy = { staleMs: 30_000, expireMs: 300_000 };
 const localRead = (path: string) => /^\/projects(?:\/[^/]+(?:\/(?:benchmarks|retrievals))?)?(?:\?|$)/.test(path);
 
 export class QueryCache {
   private entries = new Map<string, Entry>();
 
-  constructor(private now = Date.now, private capacity = 256) {}
+  constructor(private capacity = 256) {}
 
   clear() {
     const entries = [...this.entries.values()];
@@ -76,18 +68,17 @@ export class QueryCache {
     }
   }
 
-  entry(path: string | null, scope: string, policy = defaultPolicy): Entry | undefined {
+  entry(path: string | null, scope: string): Entry | undefined {
     if (!path) return;
     const normalized = normalizeQuery(path);
     const key = JSON.stringify([scope, normalized]);
     let item = this.entries.get(key);
     if (!item) {
       for (const [oldKey, old] of this.entries) {
-        if (!old.listeners.size && !old.flight &&
-            (this.expired(old) || this.entries.size >= this.capacity)) this.entries.delete(oldKey);
         if (this.entries.size < this.capacity) break;
+        if (!old.listeners.size && !old.flight) this.entries.delete(oldKey);
       }
-      item = { key, path: normalized, scope, state: pending, updatedAt: null, generation: 0, policy, listeners: new Set() };
+      item = { key, path: normalized, scope, state: pending, generation: 0, listeners: new Set() };
       this.entries.set(key, item);
     }
     return item;
@@ -95,7 +86,7 @@ export class QueryCache {
 
   snapshot<T>(entry?: Entry): QueryState<T> {
     if (!entry) return disabled;
-    return (this.expired(entry) ? pending : entry.state) as QueryState<T>;
+    return entry.state as QueryState<T>;
   }
 
   subscribe(entry: Entry | undefined, listener: Listener) {
@@ -107,20 +98,17 @@ export class QueryCache {
   ensure(entry: Entry, load: Loader, force = false): Promise<void> {
     entry.load = load;
     if (entry.flight) return entry.flight;
-    if (!force && !entry.invalidated && entry.updatedAt !== null && !this.expired(entry) &&
-        this.now() - entry.updatedAt < entry.policy.staleMs) return Promise.resolve();
+    if (!force && !entry.invalidated && entry.state.data !== undefined) return Promise.resolve();
     const generation = entry.generation;
     const controller = new AbortController();
     entry.controller = controller;
-    const data = this.expired(entry) ? undefined : entry.state.data;
-    if (data === undefined) entry.updatedAt = null;
+    const data = entry.state.data;
     this.publish(entry, { data, loading: data === undefined, refreshing: data !== undefined });
     const flight = Promise.resolve().then(() => {
       if (entry.generation !== generation) return;
       return load(controller.signal);
     }).then((result) => {
       if (entry.generation !== generation) return;
-      entry.updatedAt = this.now();
       entry.invalidated = false;
       this.publish(entry, { data: result, loading: false });
     }, (error: unknown) => {
@@ -131,7 +119,6 @@ export class QueryCache {
         this.clearAuthorization(entry.scope);
       }
       if (workspaceDenied) {
-        entry.updatedAt = null;
         if (/^\/workspaces\/[^/]+(?:\/projects\/[^/?]+)?$/.test(entry.path)) {
           this.invalidate((path, scope) => scope === entry.scope && path.startsWith(`${entry.path}/`),
             () => undefined, false);
@@ -156,11 +143,8 @@ export class QueryCache {
     refresh = true) {
     for (const entry of this.entries.values()) {
       if (!match(entry.path, entry.scope)) continue;
-      const previous = this.expired(entry) ? undefined : entry.state.data;
-      const data = update ? update(previous, entry.path) : previous;
-      const updatedAt = data === undefined ? null : data === previous ? entry.updatedAt : this.now();
+      const data = update ? update(entry.state.data, entry.path) : entry.state.data;
       this.reset(entry);
-      entry.updatedAt = updatedAt;
       entry.invalidated = true;
       this.publish(entry, { data, loading: data === undefined });
       if (refresh && entry.listeners.size && entry.load) void this.ensure(entry, entry.load, true);
@@ -175,28 +159,14 @@ export class QueryCache {
     }
   }
 
-  refreshStale(match?: (path: string) => boolean) {
-    for (const entry of this.entries.values()) {
-      if (entry.listeners.size && entry.load && (!match || match(entry.path))
-          && (entry.path !== '/geniffy/status' || this.expired(entry))) {
-        void this.ensure(entry, entry.load);
-      }
-    }
-  }
-
   refreshActive(match: (path: string) => boolean) {
     for (const entry of this.entries.values()) {
       if (entry.listeners.size && entry.load && match(entry.path)) void this.ensure(entry, entry.load, true);
     }
   }
 
-  private expired(entry: Entry) {
-    return entry.updatedAt !== null && this.now() - entry.updatedAt >= entry.policy.expireMs;
-  }
-
   private reset(entry: Entry) {
     entry.generation++;
-    entry.updatedAt = null;
     entry.invalidated = false;
     entry.flight = undefined;
     entry.controller?.abort();

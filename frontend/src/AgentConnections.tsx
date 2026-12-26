@@ -96,19 +96,15 @@ export function AgentConnections({ base, workspaceId, projectId, available, read
   const active = rows.filter((row) => !row.revoked_at && row.expires_at > now);
   const connected = active.filter((row) => row.connected_at);
   const setupConfirmed = connected.some((row) => setupId ? row.id === setupId : row.agent === selected?.id);
-  const pending = !connections.error && active.some((row) => !row.connected_at);
   const url = window.location.origin + '/api/mcp/' + encodeURIComponent(workspaceId) + '/' + encodeURIComponent(projectId);
   const local = ['localhost', '127.0.0.1', '[::1]'].includes(window.location.hostname);
   const guide = selected && setup(selected, url, projectId.replaceAll('-', ''));
   const canUseToken = available && !denied;
   useEffect(() => {
     if (!available) return;
-    const timer = window.setInterval(() => {
-      setNow(Date.now() / 1000);
-      if (pending && !document.hidden) queries.refreshActive((key) => key === connectionsPath);
-    }, 7000);
+    const timer = window.setInterval(() => setNow(Date.now() / 1000), 7000);
     return () => window.clearInterval(timer);
-  }, [available, connectionsPath, pending]);
+  }, [available]);
   useEffect(() => {
     if (!canUseToken || (grant && grant.expires_at <= now)) { copyToken.current = undefined; setGrant(undefined); }
   }, [canUseToken, grant, now]);

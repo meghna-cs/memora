@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { Terminal as TerminalIcon, Cable, Check, Copy, KeyRound, Layers3, Plug, ShieldCheck } from 'lucide-react';
 import { accountClients as clients, type ClientId } from './account-clients';
 import { setup, state, when, type Connection } from './AgentConnections';
@@ -97,15 +97,6 @@ export function AccountAgents({ workspaces, now }: { workspaces: Workspace[]; no
   const [copied, setCopied] = useState(false);
   const [confirmClose, setConfirmClose] = useState(false);
   const rows = list.data ?? [];
-  const awaitingHandshake = !list.error &&
-    rows.some((row) => !row.revoked_at && row.connected_at == null && row.expires_at > now);
-  useEffect(() => {
-    if (!awaitingHandshake) return;
-    const timer = window.setInterval(() => {
-      if (!document.hidden) queries.refreshActive((path) => path === accountPath);
-    }, 15000);
-    return () => window.clearInterval(timer);
-  }, [awaitingHandshake]);
   const visibleRows = [
     ...rows.filter((row) => row.revoked_at == null),
     ...rows.filter((row) => row.revoked_at != null)

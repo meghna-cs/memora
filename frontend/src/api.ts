@@ -1,6 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useSyncExternalStore } from 'react';
-import { ApiError, defaultPolicy, QueryCache, queryScope } from './query-cache';
-import type { QueryAccess, QueryPolicy } from './query-cache';
+import { ApiError, QueryCache, queryScope } from './query-cache';
+import type { QueryAccess } from './query-cache';
 
 export const QueryContext = createContext<{
   spaces: Readonly<Record<string, string>>; access?: QueryAccess;
@@ -9,12 +9,6 @@ export const queries = new QueryCache();
 export const ProjectMemoryAvailability = createContext(true);
 const projectBase = (path: string) => path.match(/^\/(?:workspaces\/[^/?]+\/)?projects\/[^/?]+/)?.[0];
 const getProjectId = (path: string) => projectBase(path)?.split('/').at(-1);
-
-if (typeof window !== 'undefined') {
-  window.addEventListener('focus', () => {
-    if (!document.hidden) queries.refreshStale();
-  });
-}
 
 export const categories = [
   'DECISION', 'FAILED_APPROACH', 'VERIFIED_FIX', 'BUG', 'ARCHITECTURE', 'CONVENTION',
@@ -180,28 +174,16 @@ function removeRow(data: unknown, field: string, matches: (row: Record<string, u
   };
 }
 
-export function refreshReviewOnReturn(base: string) {
-  function refresh() {
-    window.removeEventListener('focus', refresh, true);
-    queries.invalidate((key) => key === `${base}/review` || key === `${base}/review/decided`);
-  }
-  window.addEventListener('focus', refresh, true);
-}
-
 export function useMemoryApi<T>(path: string | null) {
   const available = useContext(ProjectMemoryAvailability);
-  const policy = path && /\/(?:memories|facts|handoffs|analytics|activity|workflows)(?:\/|\?|$)/.test(path)
-    ? memoryReadPolicy : defaultPolicy;
-  return useApi<T>(available ? path : null, 0, policy);
+  return useApi<T>(available ? path : null);
 }
 
-const memoryReadPolicy: QueryPolicy = { staleMs: 60_000, expireMs: defaultPolicy.expireMs };
-
-export function useApi<T>(path: string | null, revision = 0, policy: QueryPolicy = defaultPolicy) {
+export function useApi<T>(path: string | null, revision = 0) {
   const { spaces, access } = useContext(QueryContext);
   const project = (path?.startsWith('/projects/') && getProjectId(path)) || null;
   const scope = queryScope(project, project ? spaces[project] ?? null : null, access);
-  const entry = queries.entry(path, scope, policy);
+  const entry = queries.entry(path, scope);
   const last = useRef({ entry, revision });
   const subscribe = useCallback((listener: () => void) => queries.subscribe(entry, listener), [entry]);
   const snapshot = useCallback(() => queries.snapshot<T>(entry), [entry]);

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import { ArrowRight, Layers3, Plus } from 'lucide-react';
 import { Link, NavLink, useMatch, useNavigate, useParams } from 'react-router-dom';
 import { api, date, queries, useApi } from './api';
@@ -61,27 +61,9 @@ export function Workspaces({ account, demoAccess }: { account: DashboardAccount;
   // the workspace request confirms access.
   const projectBase = workspaceId && !membersPage && !workspaceDenied
     ? `/workspaces/${encodeURIComponent(workspaceId)}/projects` : null;
-  const [memoryRevision, setMemoryRevision] = useState(0);
-  const [projectListRevision, setProjectListRevision] = useState(0);
-  const projects = useApi<WorkspaceProjectInfo[]>(projectBase, projectListRevision);
-  const project = useApi<WorkspaceProjectInfo>(projectBase && projectId ? `${projectBase}/${encodeURIComponent(projectId)}` : null, memoryRevision);
-  const setup = project.error ? undefined : project.data?.memory_setup;
-  const listPending = !projectId && !projects.error && Boolean(projects.data?.some(({ memory_setup }) =>
-    memory_setup === 'queued' || memory_setup === 'provisioning' || memory_setup === 'retrying'));
-  useEffect(() => {
-    if (setup !== 'queued' && setup !== 'provisioning' && setup !== 'retrying') return;
-    const timer = window.setInterval(() => {
-      if (document.visibilityState === 'visible') setMemoryRevision((revision) => revision + 1);
-    }, 10000);
-    return () => window.clearInterval(timer);
-  }, [projectId, setup]);
-  useEffect(() => {
-    if (!listPending) return;
-    const timer = window.setInterval(() => {
-      if (document.visibilityState === 'visible') setProjectListRevision((revision) => revision + 1);
-    }, 10000);
-    return () => window.clearInterval(timer);
-  }, [projectBase, listPending]);
+  const projects = useApi<WorkspaceProjectInfo[]>(projectBase);
+  const projectPath = projectBase && projectId ? `${projectBase}/${encodeURIComponent(projectId)}` : null;
+  const project = useApi<WorkspaceProjectInfo>(projectPath);
   const [dialog, setDialog] = useState<'create' | 'rename'>();
   const canRename = selected?.role === 'owner' || selected?.role === 'admin';
   const openWorkspace = (workspace: WorkspaceInfo) => {
@@ -108,7 +90,13 @@ export function Workspaces({ account, demoAccess }: { account: DashboardAccount;
         {agentPage ? <><Feedback {...list} /><AccountAgentConnections workspaces={list.error ? [] : list.data ?? []} /></> : workspaceId ? <>
           {!projectId && <>
             <Heading context key={workspaceId} title={selected?.name ?? 'Workspace details'} subtitle={membersPage ? 'Manage the people who can access this workspace.' : 'Projects in this workspace share access with its members.'}
-              action={canRename && <button className="button" onClick={() => setDialog('rename')}>Rename workspace</button>} />
+              action={<div className="actions">
+                <button className="button" onClick={() => {
+                  const base = `/workspaces/${encodeURIComponent(workspaceId)}`;
+                  queries.refreshActive((path) => path === base || path.startsWith(`${base}/`));
+                }}>Refresh workspace data</button>
+                {canRename && <button className="button" onClick={() => setDialog('rename')}>Rename workspace</button>}
+              </div>} />
           </>}
           <Feedback {...detail} />
           {selected && !projectId && <nav aria-label="Workspace navigation" className="actions section-nav">
@@ -119,7 +107,7 @@ export function Workspaces({ account, demoAccess }: { account: DashboardAccount;
           {selected && (membersPage ? <WorkspaceMembers key={selected.id} workspaceId={selected.id} role={selected.role} />
             : <WorkspaceProjects key={`${selected.id}/${projectId ?? ''}`} workspaceId={selected.id}
               projectId={projectId} canManage={canRename} list={projects} detail={project}
-              refreshMemory={() => setMemoryRevision((value) => value + 1)} />)}
+              refreshMemory={() => queries.refreshActive((path) => path === projectPath)} />)}
           {selected && !projectId && !membersPage && <details className="disclosure workspace-metadata">
             <summary>Workspace information</summary>
             <dl className="kv"><dt>Created</dt><dd>{date(selected.created_at)}</dd><dt>Last updated</dt><dd>{date(selected.updated_at)}</dd></dl>
@@ -127,7 +115,11 @@ export function Workspaces({ account, demoAccess }: { account: DashboardAccount;
         </> : <section className="workspace-landing" aria-labelledby="workspace-landing-title">
           <div className="heading context-heading workspace-landing-heading">
             <div><h1 id="workspace-landing-title">Workspaces</h1><p>Open a workspace to manage its engineering projects and shared memory.</p></div>
-            {list.data?.length !== 0 && <button className="button primary" onClick={createWorkspace}><Plus size={16} /> Create workspace</button>}
+            <div className="actions">
+              <button className="button" disabled={list.loading || list.refreshing}
+                onClick={() => queries.refreshActive((path) => path === '/workspaces')}>Refresh workspaces</button>
+              {list.data?.length !== 0 && <button className="button primary" onClick={createWorkspace}><Plus size={16} /> Create workspace</button>}
+            </div>
           </div>
           <Feedback {...list} />
           {list.data?.length === 0 && <div className="workspace-empty">

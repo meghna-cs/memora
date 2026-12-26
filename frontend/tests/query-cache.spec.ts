@@ -31,40 +31,30 @@ test('equivalent URLs share an in-flight read and fresh response', async () => {
   expect(cache.snapshot(same).data).toBe(1);
 });
 
-test('stale data survives background refresh failure until expiry', async () => {
-  let time = 0;
-  const cache = new QueryCache(() => time);
-  const row = cache.entry(path, scope, { staleMs: 30, expireMs: 90 })!;
+test('cached data survives a failed manual refresh and stays available on return', async () => {
+  const cache = new QueryCache();
+  const row = cache.entry(path, scope)!;
   await cache.ensure(row, async () => ['saved']);
-  time = 30;
-  const background = cache.ensure(row, async () => { throw new Error('Unavailable'); });
+  const background = cache.ensure(row, async () => { throw new Error('Unavailable'); }, true);
   expect(cache.snapshot(row)).toEqual({ data: ['saved'], loading: false, refreshing: true });
   await background;
   expect(cache.snapshot(row)).toEqual({ data: ['saved'], loading: false, error: 'Unavailable' });
-  time = 90;
-  expect(cache.snapshot(row)).toEqual({ loading: true });
   await cache.ensure(row, async () => ['new']);
+  expect(cache.snapshot(row).data).toEqual(['saved']);
+  await cache.ensure(row, async () => ['new'], true);
   expect(cache.snapshot(row).data).toEqual(['new']);
 });
 
-test('navigation refreshes only the shell while focus can refresh stale page reads', async () => {
-  let time = 0;
-  const cache = new QueryCache(() => time);
-  const registry = cache.entry('/projects', scope)!;
+test('returning from another project reuses its own cached data', async () => {
+  const cache = new QueryCache();
   const page = cache.entry(path, scope)!;
-  const calls = { registry: 0, page: 0 };
-  const loadRegistry = async () => ++calls.registry;
-  const loadPage = async () => ++calls.page;
-  cache.subscribe(registry, () => {});
-  cache.subscribe(page, () => {});
-  await Promise.all([cache.ensure(registry, loadRegistry), cache.ensure(page, loadPage)]);
-  time = 30_000;
-  cache.refreshStale((key) => key === '/projects');
-  await cache.ensure(registry, loadRegistry);
-  expect(calls).toEqual({ registry: 2, page: 1 });
-  cache.refreshStale();
-  await cache.ensure(page, loadPage);
-  expect(calls).toEqual({ registry: 2, page: 2 });
+  const other = cache.entry('/projects/other/memories', queryScope('other', 'other_space'))!;
+  await cache.ensure(page, async () => ['first']);
+  await cache.ensure(other, async () => ['second']);
+  const returned = cache.entry(path, scope)!;
+  await cache.ensure(returned, async () => ['unexpected read']);
+  expect(cache.snapshot(returned).data).toEqual(['first']);
+  expect(cache.snapshot(other).data).toEqual(['second']);
 });
 
 test('invalidation removes deleted items before rereading and ignores an outdated response', async () => {
@@ -137,17 +127,14 @@ test('explicit refresh deduplicates while a visible request is in flight', async
   expect(cache.snapshot(row).data).toEqual(['updated']);
 });
 
-test('invalidation keeps the original expiry when refresh fails', async () => {
-  let now = 0;
-  const cache = new QueryCache(() => now);
-  const row = cache.entry(path, scope, { staleMs: 30, expireMs: 90 })!;
+test('an inactive view reloads on return after a relevant mutation invalidates it', async () => {
+  const cache = new QueryCache();
+  const row = cache.entry(path, scope)!;
   await cache.ensure(row, async () => ['saved']);
-  now = 25;
   cache.invalidate(() => true);
-  await cache.ensure(row, async () => { throw new Error('Unavailable'); });
   expect(cache.snapshot(row).data).toEqual(['saved']);
-  now = 90;
-  expect(cache.snapshot(row)).toEqual({ loading: true });
+  await cache.ensure(row, async () => ['changed']);
+  expect(cache.snapshot(row).data).toEqual(['changed']);
 });
 
 test('ending an account scope aborts outstanding reads and discards their results', async () => {

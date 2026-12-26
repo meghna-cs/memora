@@ -63,9 +63,9 @@ const recordTones: Partial<Record<RecordItem['type'], string>> = {
   BUG: 'red', INCIDENT: 'red', HANDOFF: 'handoff',
 };
 
-export function RecordList({ items }: { items: RecordItem[] }) {
+export function RecordList({ items, empty = 'No engineering records match this view.' }: { items: RecordItem[]; empty?: string }) {
   const projectPath = useProjectPath();
-  if (!items.length) return <Feedback empty="No engineering records match this view." />;
+  if (!items.length) return <Feedback empty={empty} />;
   return <ul className="records engineering-records">{items.map((item) =>
     <li key={item.id}><Link to={projectPath(`/memory/${item.id}`)}><div>
       <span className={`tag ${recordTones[item.type] ?? ''}`}>{label(item.type)}</span>

@@ -11,9 +11,10 @@ async function signUpAndLogin(page: Page, name: string) {
   await page.getByLabel('Confirm password').fill(password);
   await page.getByRole('button', { name: 'Create account' }).click();
   await expect(page).toHaveURL(/\/login$/);
-  await page.getByLabel('Email').fill(email);
-  await page.getByLabel('Password', { exact: true }).fill(password);
-  await page.getByRole('button', { name: 'Log in' }).click();
+  const login = page.getByRole('form', { name: 'Log in', exact: true });
+  await login.getByLabel('Email').fill(email);
+  await login.getByLabel('Password', { exact: true }).fill(password);
+  await login.getByRole('button', { name: 'Log in' }).click();
   await expect(page).toHaveURL(/\/app\/workspaces$/);
   return email;
 }
@@ -391,7 +392,58 @@ test('project deep links start independent reads and warm Overview returns witho
   console.log(`Project navigation API reads: ${coldReads} cold, ${reads.length - coldReads} across tab switch and Overview revisit.`);
 });
 
-test('settled agent connections stay idle until explicitly refreshed', async ({ page }) => {
+test('visited project screens reuse cached data until manual refresh or browser reload', async ({ page }) => {
+  await page.clock.install();
+  const base = '/api/workspaces/w/projects';
+  const workspace = { id: 'w', name: 'Fixture workspace', role: 'owner' };
+  const projects = ['first', 'second'].map((id) => ({
+    id, workspace_id: 'w', name: id === 'first' ? 'First project' : 'Second project', memory_configured: true,
+  }));
+  const reads: string[] = [];
+  let learned = 26;
+  await page.route('**/api/**', async (route) => {
+    const path = new URL(route.request().url()).pathname;
+    if (path === '/api/auth/me') return route.fulfill({ json: { id: 'fixture', email: 'owner@example.com' } });
+    reads.push(path);
+    if (path === '/api/workspaces') return route.fulfill({ json: [workspace] });
+    if (path === '/api/workspaces/w') return route.fulfill({ json: workspace });
+    if (path === base) return route.fulfill({ json: projects });
+    const project = projects.find(({ id }) => path === `${base}/${id}`);
+    if (project) return route.fulfill({ json: project });
+    if (path.endsWith('/facts')) return route.fulfill({ json: { total: path.startsWith(`${base}/first/`) ? learned : 8, memories: [] } });
+    if (path.endsWith('/analytics')) return route.fulfill({ json: { categories: { VERIFIED_FIX: 0 } } });
+    if (path.endsWith('/benchmarks')) return route.fulfill({ json: [] });
+    return route.fulfill({ json: { items: [], total: 0 } });
+  });
+  const metric = (title: string) => page.locator('.stat').filter({ has: page.getByText(title, { exact: true }) }).locator('strong');
+  await page.goto('/app/workspaces/w/projects/first');
+  await expect(metric('Learned memories')).toHaveText('26');
+  await expect(metric('Engineering records')).toHaveText('0');
+  await expect(page.getByText('No project handoffs saved yet.')).toBeVisible();
+  await page.getByRole('link', { name: 'Analytics', exact: true }).first().click();
+  await expect(page.getByText('No structured engineering records saved for this project yet.')).toBeVisible();
+  await page.getByRole('link', { name: 'Overview', exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'Overview', exact: true })).toBeVisible();
+  const switcher = page.getByRole('combobox', { name: 'Switch project' });
+  await switcher.selectOption('second');
+  await expect(metric('Learned memories')).toHaveText('8');
+  await expect(page.getByText('No dashboard retrievals recorded.')).toBeVisible();
+  await expect(page.getByText('Geniffy has no coding sessions for this space yet.')).toBeVisible();
+  const before = reads.length;
+  learned = 27;
+  await page.clock.fastForward(6 * 60_000);
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  await switcher.selectOption('first');
+  await expect(metric('Learned memories')).toHaveText('26');
+  expect(reads.slice(before)).toEqual([]);
+  await page.getByRole('button', { name: 'Refresh project data' }).click();
+  await expect(metric('Learned memories')).toHaveText('27');
+  learned = 28;
+  await page.reload();
+  await expect(metric('Learned memories')).toHaveText('28');
+});
+
+test('pending agent connections stay idle until explicitly refreshed', async ({ page }) => {
   await page.clock.install();
   const path = '/api/account-agent-connections';
   let accountReads = 0;
@@ -401,14 +453,14 @@ test('settled agent connections stay idle until explicitly refreshed', async ({ 
     if (url === '/api/auth/me') return route.fulfill({ json: { id: 'fixture', email: 'owner@example.com' } });
     if (url === path) {
       accountReads++;
-      return route.fulfill({ json: [{ id: 'verified', agent: 'codex', projects: [],
-        connected_at: 1, expires_at: 4102444800 }] });
+      return route.fulfill({ json: [{ id: 'test-agent', agent: 'codex', projects: [],
+        connected_at: accountReads === 1 ? null : 1, expires_at: 4102444800 }] });
     }
     if (url === '/api/agent-connections') legacyReads++;
     return route.fulfill({ json: [] });
   });
   await page.goto('/app/agent-connections');
-  await expect(page.getByText('1 authenticated', { exact: true })).toBeVisible();
+  await expect(page.getByText('0 authenticated', { exact: true })).toBeVisible();
   await expect(page.getByText('No active connections.')).toBeVisible();
   await page.clock.runFor(31_000);
   expect([accountReads, legacyReads]).toEqual([1, 1]);
@@ -464,7 +516,7 @@ test('workspace projects can be managed without provisioning or crossing workspa
   expect((await page.request.get('/api/projects/memora')).status()).toBe(403);
 });
 
-test('managed provisioning shows queued, provisioning and retrying through project status reads', async ({ page }) => {
+test('managed provisioning updates only when checking project memory status', async ({ page }) => {
   test.skip(!process.env.MEMORA_TEST_LOCAL_BACKEND, 'Enable the isolated local FastAPI server for this check.');
   await page.goto('/app/workspaces');
   await page.getByLabel('Email').fill('demo-owner@example.com');
@@ -488,12 +540,15 @@ test('managed provisioning shows queued, provisioning and retrying through proje
   await page.getByRole('link', { name: /Queued engineering project/ }).click();
   await expect(page.getByText('Queued', { exact: true })).toBeVisible();
   setup = 'provisioning';
-  await page.clock.runFor(10000);
+  await page.clock.runFor(21_000);
+  await expect(page.getByText('Queued', { exact: true })).toBeVisible();
+  expect(reads).toBe(1);
+  await page.getByRole('button', { name: 'Check memory status' }).click();
   await expect(page.getByText('Provisioning', { exact: true })).toBeVisible();
   setup = 'retrying';
   await page.getByRole('button', { name: 'Check memory status' }).click();
   await expect(page.getByText('Retrying', { exact: true })).toBeVisible();
-  expect(reads).toBeGreaterThanOrEqual(3);
+  expect(reads).toBe(3);
 });
 
 test('hierarchical breadcrumbs switch context without reloading and fit long names on mobile', async ({ page }) => {

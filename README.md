@@ -1,10 +1,28 @@
 # MEMORA
 
-MEMORA gives software teams and their coding agents a shared engineering memory. Before investigating an error, an agent can look up approaches the team already ruled out, find a verified fix, and pick up an unfinished handoff. MEMORA was built for Studio1 Buildathon Path 2. Team nova shares the `team_nova` Geniffy space.
+MEMORA gives software teams and their coding agents a shared engineering memory. Save verified fixes, architecture decisions, and handoffs in a project, then retrieve them from the dashboard or an MCP client. Each workspace project has its own Geniffy space and restricted credential.
 
-For hosted setup, the [deployment guide](docs/deployment.md) covers the same-origin web service, managed PostgreSQL, and invitation email. The hosted workspace app starts without Vault or Geniffy credentials.
+MEMORA began as a Studio1 Buildathon project. The original team demonstration and its native Geniffy setup are documented in the [buildathon runbook](docs/hackathon-demo.md).
 
-## Get started from a fresh clone
+## Use hosted MEMORA
+
+1. Open [MEMORA](https://memora-9uiu.onrender.com) and sign in. Registration availability depends on the deployment's signup policy.
+2. Open **Workspaces** and create or join a workspace. A workspace owner or admin can create a project when project creation is open.
+3. When the project shows **Project memory ready**, open it to save an engineering record and search its memory.
+4. Open **Agent Connections** from the sidebar, choose a client, and grant only the projects it needs. [Connect an agent](docs/agent-connections.md)
+
+## Documentation
+
+| Guide | Use it for |
+| --- | --- |
+| [Local setup](docs/setup.md) | Develop with FastAPI, Vite, and SQLite. |
+| [Hosted-style local testing](docs/local-release-testing.md) | Test the Docker image with disposable PostgreSQL and verified TLS. |
+| [Hosted deployment](docs/deployment.md) | Configure Render, PostgreSQL roles, signup gates, and the provisioning worker. |
+| [Architecture](docs/architecture.md) | Understand memory storage, access boundaries, and credential flow. |
+| [Agent connections](docs/agent-connections.md) · [Client support](docs/agent-client-support.md) | Connect MCP clients, manage grants, and troubleshoot access. |
+| [Provider provisioning](docs/provider-provisioning.md) | Diagnose jobs, recover leases, and reconcile uncertain credential issuance. |
+
+## Develop from a fresh clone
 
 To exercise the hosted workspace dashboard and its production Docker build on this machine, use the [isolated local PostgreSQL setup](docs/local-release-testing.md). It runs both the backend and frontend without using your existing database or Geniffy credentials.
 
@@ -37,7 +55,7 @@ npm --prefix frontend ci
 test -e .env || cp .env.example .env
 ```
 
-### 2. Connect Geniffy
+### 2. Optionally connect the local Geniffy demo
 
 The dashboard and offline checks can start with the sample configuration. Reading or writing real engineering memory requires a Geniffy key limited to the exact space configured below.
 
@@ -90,10 +108,10 @@ Open the [homepage](http://localhost:5173), [create an account](http://localhost
 | **Dead-End Firewall** | Use the recall form in Memory Explorer to look up prior failures and verified alternatives before retrying an approach. |
 | **Agent Handoff OS** | Use Agent Handoffs to record progress, failed attempts, blockers, and next steps, then update or complete the handoff. |
 | **Architecture Guardian** | Use Workflow Studio to record design decisions, alternatives, trade-offs, and consequences. |
-| **ReviewDNA** | Capture recurring review findings and verification steps in Workflow Studio. Inspect the native queue in MEMORA and approve or reject findings in Geniffy. |
+| **ReviewDNA** | Capture recurring review findings and verification steps in Workflow Studio. Workspace owners and admins can review queue entries and findings in MEMORA when Geniffy allows decisions with the project credential. |
 | **RepoMentor** | Save and retrieve repository entry points, owners, runbook steps, and verification commands in Workflow Studio. |
 | **IncidentMemory** | Capture symptoms, root causes, resolutions, and prevention steps in Workflow Studio. |
-| **AgentSync** | Connect coding agents to the same Geniffy space through native MCP. Browse shared activity and memory from the dashboard. |
+| **Agent connections** | Connect coding agents through the account MCP gateway and grant access to selected projects. |
 
 Memory Explorer distinguishes application records from the facts Geniffy learns from them. A source can be deleted, and a learned fact can be corrected or forgotten. Analytics shows actual category counts and retrieval measurements. Benchmark results label manual runs and automated fixture runs separately. [Demo and measurement methodology](docs/demo.md)
 
@@ -101,17 +119,19 @@ Memory Explorer distinguishes application records from the facts Geniffy learns 
 
 ```mermaid
 flowchart LR
-  UI[React dashboard] -->|/api through Vite| API[FastAPI]
-  API -->|Restricted key| G[Geniffy project space]
-  API --> DB[SQLite project metadata and measurements]
-  A[Coding agents] -->|Native MCP| G
+  UI[React dashboard] -->|Same-origin API| API[FastAPI]
+  A[Coding agents] -->|Account MCP| API
+  API -->|Restricted project credential| G[Geniffy project space]
+  API --> DB[PostgreSQL]
+  W[Provisioning worker] -->|Jobs and encrypted project credentials| DB
+  W -->|Provisioning credential| G
 ```
 
 - **Geniffy** stores engineering records, learned facts, and shared agent memory. FastAPI scopes access to the configured project space and keeps the credential on the server.
-- **SQLite** stores the local project registry, retrieval timings, and benchmark measurements. Engineering memory persists in Geniffy when the local database is replaced.
-- **React and FastAPI** reuse recent reads in memory. The dashboard keeps successful data visible during a background refresh, and writes invalidate the affected cached views. FastAPI shares overlapping source reads and uses source metadata for Overview and category counts.
+- **PostgreSQL** stores accounts, sessions, workspace access, provisioning jobs, agent grants, and encrypted project credentials. The loopback development profile uses SQLite.
+- **React and FastAPI** reuse reads in memory. The dashboard keeps data from visited views as you navigate. Use the refresh buttons or reload the browser to fetch updates. Saves update the affected views. FastAPI shares overlapping source reads and uses source metadata for Overview and category counts.
 
-This is a local team-development application. Keep both servers on loopback. One backend process uses one restricted credential and can connect to its configured Geniffy space. Registering a project records its metadata locally. [Architecture and trust boundaries](docs/architecture.md)
+In the hosted service, a separate worker provisions project spaces and issues restricted credentials. The web service and MCP gateway use those restricted credentials. Keep the Vite and FastAPI development servers on loopback. [Architecture and trust boundaries](docs/architecture.md)
 
 ## Tests and build
 

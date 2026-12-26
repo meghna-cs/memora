@@ -19,17 +19,10 @@ export function AccountAgentConnections({ workspaces }: { workspaces: { id: stri
   const [projectId, setProjectId] = useState('');
   const [legacySetup, showLegacySetup] = useState(false);
   const [now, setNow] = useState(() => Date.now() / 1000);
-  const awaitingHandshake = !directory.error &&
-    directory.data?.some((row) => row.connected_at == null && row.expires_at > now);
   useEffect(() => {
-    const timer = window.setInterval(() => {
-      setNow(Date.now() / 1000);
-      if (awaitingHandshake && !document.hidden) {
-        queries.refreshActive((path) => path === '/agent-connections');
-      }
-    }, 15000);
+    const timer = window.setInterval(() => setNow(Date.now() / 1000), 15000);
     return () => window.clearInterval(timer);
-  }, [awaitingHandshake]);
+  }, []);
   const workspace = workspaces.find((entry) => entry.id === workspaceId);
   const base = workspace ? '/workspaces/' + encodeURIComponent(workspace.id) + '/projects' : null;
   const projects = useApi<WorkspaceProjectInfo[]>(base);

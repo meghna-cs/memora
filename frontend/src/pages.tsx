@@ -1,7 +1,7 @@
 import { useContext, useState, type ReactNode } from 'react';
 import { Activity, ArrowRight, ArrowUpRight, BookOpen, Boxes, GitPullRequest, ShieldCheck, Terminal } from 'lucide-react';
 import { Link } from 'react-router-dom';
-import { date, label, queries, refreshReviewOnReturn, send, useApi, useMemoryApi, ProjectMemoryAvailability } from './api';
+import { date, label, queries, send, useApi, useMemoryApi, ProjectMemoryAvailability } from './api';
 import type { Benchmark, NativeResult, Project, Records, Retrievals, Status } from './api';
 import { ActionResult, Dialog, Feedback, Heading, NativeList, Panel, RecordList, StatusTag, useAction, values } from './components';
 import { useProjectPath, ProjectRouteContext, useProjectViewState } from './routes';
@@ -47,14 +47,16 @@ export function Overview({ project, base, memoryTools }: { project: Pick<Project
     </div>)}<div className="stat"><span><ShieldCheck size={16} />Failures avoided · latest pair</span>
       <strong>{recentPair ? Math.max(0, recentPair.difference) : '—'}</strong>
       {recentPair && <small>{recentPair.source}{recentPair.difference < 0 ? ` · ${-recentPair.difference} additional failures with memory` : ''}</small>}
+      {trials.data && !recentPair && <small>No completed memory-on/off trial pair</small>}
     </div></div>
     <div className={memoryTools ? "overview-grid project-overview-grid" : "overview-grid"}>
       <div className="stack">
       <Panel title="Recent engineering records" action={<Link className="panel-link" to={projectPath('/memory')}>View all <ArrowUpRight size={14} aria-hidden="true" /></Link>}>
-        <Feedback {...records} />{records.data && <RecordList items={records.data.items} />}
+        <Feedback {...records} />{records.data && <RecordList items={records.data.items}
+          empty="No structured records saved yet. Learned facts are listed under Learned Facts." />}
       </Panel>
       <Panel title="Recent handoffs" action={<Link className="panel-link" to={projectPath('/handoffs')}>Open handoffs <ArrowUpRight size={14} aria-hidden="true" /></Link>}>
-        <Feedback {...handoffs} />{handoffs.data && <RecordList items={handoffs.data.items.slice(0, 4)} />}
+        <Feedback {...handoffs} />{handoffs.data && <RecordList items={handoffs.data.items.slice(0, 4)} empty="No project handoffs saved yet." />}
       </Panel>
       </div>
       <div className="stack">
@@ -157,12 +159,15 @@ export function Review({ base, canDecide = false }: { base: string; canDecide?: 
       disabled={decision.pending} onClick={() => decide(id, action)}>{reviewActionLabels[action]}</button>);
   };
   const providerDenial = providerDenied[reviewKind] && <p className="muted">
-    This project credential cannot submit these decisions. If you have access to this space in Geniffy, use <a href={reviewUrl} target="_blank" rel="noreferrer"
-      onClick={() => refreshReviewOnReturn(base)}>Geniffy Review</a>.
+    This project credential cannot submit these decisions. If you have access to this space in Geniffy, use <a href={reviewUrl} target="_blank" rel="noreferrer">Geniffy Review</a>.
   </p>;
   return <>
     <Heading title="Review Queue" subtitle="Inspect draft lessons and past decisions before agents reuse them."
-      action={!hosted && <a className="button primary" href={reviewUrl} target="_blank" rel="noreferrer" onClick={() => refreshReviewOnReturn(base)}>Open Geniffy Review <ArrowRight size={15} /></a>} />
+      action={!hosted && <div className="actions">
+        <button className="button" onClick={() => queries.refreshActive((path) =>
+          path === `${base}/review` || path.startsWith(`${base}/review/`))}>Refresh review</button>
+        <a className="button primary" href={reviewUrl} target="_blank" rel="noreferrer">Open Geniffy Review <ArrowRight size={15} /></a>
+      </div>} />
     <div className="review-banner"><ShieldCheck size={20} /><div><strong>Review-first</strong><p>{hosted ? "Review results are scoped to this project." : "Authorized owners approve or reject draft lessons in Geniffy."}</p></div>
       <StatusTag value={queue.data?.review_first === true ? 'enabled' : queue.data?.review_first === false ? 'off' : queue.loading ? 'checking' : 'unavailable'} />
     </div>
@@ -220,7 +225,8 @@ export function Analytics({ base }: { base: string }) {
       <div className="stat"><span>Completed handoffs · recent</span><strong>{completed ?? '—'} / {handoffs.data?.items.length ?? '—'}</strong><small>From the latest Geniffy handoff records</small></div>
     </div>
     <div className="grid-two">
-      <Panel title="Engineering records by category"><Feedback {...stats} />
+      <Panel title="Engineering records by category" description="Counts structured project records, such as decisions and verified fixes. Geniffy’s learned facts have their own total."><Feedback {...stats}
+        empty={counts.length > 0 && counts.every(([, count]) => count === 0) ? 'No structured engineering records saved for this project yet.' : undefined} />
         <div className="bars">{counts.map(([key, count]) => <div key={key}>
           <span>{label(key)}</span><div className="bar-track"><div style={{ width: `${(count ?? 0) * 100 / scale}%` }} /></div><strong>{count ?? '—'}</strong>
         </div>)}</div>

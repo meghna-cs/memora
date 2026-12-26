@@ -1,8 +1,8 @@
-import { useContext, useEffect, useState } from 'react';
+import { useContext, useState } from 'react';
 import type { ReactNode } from 'react';
 import { Activity, BookOpen, Boxes, GitPullRequest, LayoutDashboard, Network, Settings2, ShieldCheck, Layers3, ChevronRight } from 'lucide-react';
 import { Link, NavLink, Route, Routes, useLocation } from 'react-router-dom';
-import { QueryContext, queries, useApi } from './api';
+import { QueryContext, useApi } from './api';
 import type { Project, Status } from './api';
 import { Feedback } from './components';
 import { Analytics, Overview, Projects, Review, Settings } from './pages';
@@ -25,10 +25,6 @@ export interface DashboardAccount {
 export function App({ account }: { account: DashboardAccount }) {
   const location = useLocation();
   const { access } = useContext(QueryContext);
-  useEffect(() => {
-    // Page components manage their own reads. Keep the persistent shell current.
-    queries.refreshStale((path) => path === '/projects' || path === '/geniffy/status');
-  }, [location.pathname]);
   const [projectId, selectProject] = useState('memora');
   const [revision, setRevision] = useState(0);
   const projects = useApi<Project[]>('/projects');

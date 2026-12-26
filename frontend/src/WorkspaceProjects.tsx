@@ -106,7 +106,8 @@ export function WorkspaceProjects({ workspaceId, projectId, canManage, list, det
   workspaceId: string; projectId?: string; canManage: boolean;
   list: QueryState<WorkspaceProjectInfo[]>; detail: QueryState<WorkspaceProjectInfo>; refreshMemory: () => void;
 }) {
-  const base = `/workspaces/${encodeURIComponent(workspaceId)}/projects`;
+  const workspace = `/workspaces/${encodeURIComponent(workspaceId)}`;
+  const base = `${workspace}/projects`;
   const endpoint = projectId ? `${base}/${encodeURIComponent(projectId)}` : null;
   const { pathname } = useLocation();
   const [viewState] = useState(() => new Map<string, string>());
@@ -131,6 +132,7 @@ export function WorkspaceProjects({ workspaceId, projectId, canManage, list, det
     {projectId ? <>
       <Heading context title={project?.name ?? 'Project details'} subtitle="Project settings and engineering memory." action={project && endpoint && <div className="actions">
         <button className="button" onClick={() => queries.refreshActive((path) =>
+          path === workspace || path === base ||
           path === endpoint || path.startsWith(`${endpoint}/`))}>Refresh project data</button>
         {canManage && <>
           <button className="button" onClick={() => { setNotice(''); setEditing(true); }}>Edit project</button>
