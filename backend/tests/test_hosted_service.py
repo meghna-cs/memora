@@ -112,8 +112,46 @@ def test_hosted_signup_closed_without_key(hosted_api):
     assert "Registration is closed" in response.json()["detail"]
 
 
-def test_hosted_signup_requires_valid_email_bound_code(hosted_client):
-    client, _ = hosted_client
+def test_hosted_public_signup_keeps_login_and_project_pause(hosted_api, monkeypatch):
+    config, engine = hosted_api
+    existing_email = "existing@example.com"
+    with TestClient(main.create_app(config), base_url=ORIGIN, headers={"Origin": ORIGIN}) as client:
+        signup(client, existing_email)
+
+    monkeypatch.setenv("MEMORA_PROFILE", "service")
+    monkeypatch.setenv("MEMORA_WEB_DIST", str(config.web_dist))
+    monkeypatch.setenv("FRONTEND_ORIGIN", ORIGIN)
+    monkeypatch.setenv("DATABASE_URL", HOSTED_DB)
+    monkeypatch.setenv("MEMORA_PUBLIC_SIGNUP_ENABLED", "true")
+    monkeypatch.delenv("MEMORA_SIGNUP_KEY", raising=False)
+    monkeypatch.setenv("MEMORA_PROJECT_CREATION_ENABLED", "false")
+    credentials = {"email": "public@example.com", "password": "hosted-test-password"}
+    with TestClient(main.create_app(), base_url=ORIGIN, headers={"Origin": ORIGIN}) as client:
+        assert client.post("/api/auth/register", json={**credentials, "password": "short"}).status_code == 422
+        denied = client.post("/api/auth/register", json=credentials, headers={"Origin": "https://foreign.example.com"})
+        assert denied.status_code == 403
+        assert client.post("/api/auth/register", json=credentials).status_code == 202
+        assert client.post("/api/auth/login", json=credentials).status_code == 200
+        workspace = client.post("/api/workspaces", json={"name": "Public signup workspace"})
+        assert workspace.status_code == 201
+        blocked = client.post(f"/api/workspaces/{workspace.json()['id']}/projects", json={"name": "Paused project"})
+        assert blocked.status_code == 503 and "temporarily paused" in blocked.json()["detail"]
+        existing = client.post("/api/auth/login", json={**credentials, "email": existing_email})
+        assert existing.status_code == 200
+        assert client.get("/api/workspaces").json() == []
+    with engine.connect() as db:
+        assert db.exec_driver_sql("SELECT count(*) FROM provisioning_job").scalar_one() == 0
+
+
+@pytest.mark.parametrize("public_signup_enabled", [False, True])
+def test_hosted_signup_requires_valid_email_bound_code(hosted_api, public_signup_enabled):
+    config, _ = hosted_api
+    with TestClient(main.create_app(config.model_copy(update={"public_signup_enabled": public_signup_enabled})),
+                    base_url=ORIGIN) as client:
+        assert_email_bound_signup_code(client)
+
+
+def assert_email_bound_signup_code(client):
     email = "approved@example.com"
     code = issue_signup_code(TEST_SIGNUP_KEY, email)
     credentials = {"email": email, "password": "hosted-test-password"}

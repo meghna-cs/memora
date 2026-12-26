@@ -96,6 +96,7 @@ class Authentication:
         self.dummy_hash = self.hasher.hash(token_urlsafe(32))
         self.rate_limit = AuthRateLimit()
         self.signup_key = settings.signup_key
+        self.public_signup_enabled = settings.public_signup_enabled
         self.hosted_signup = settings.web_dist is not None and urlsplit(settings.frontend_origin).hostname not in {
             "localhost", "127.0.0.1", "::1",
         }
@@ -103,7 +104,7 @@ class Authentication:
     def check_signup(self, data: Registration):
         key = self.signup_key.get_secret_value()
         if not key:
-            if self.hosted_signup:
+            if self.hosted_signup and not self.public_signup_enabled:
                 raise HTTPException(403, "Registration is closed. Contact the MEMORA operator for access.")
             return
         match = SIGNUP_CODE.fullmatch(data.signup_code.get_secret_value()) if data.signup_code else None

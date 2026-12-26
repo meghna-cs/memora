@@ -75,6 +75,7 @@ class Settings(BaseModel):
     space: str = Field(default=DEMO_SPACE, pattern=SPACE_PATTERN)
     database_url: str = Field(default=f"sqlite:///{(ROOT / 'memora.db').as_posix()}", repr=False)
     signup_key: SecretStr = SecretStr("")
+    public_signup_enabled: bool = False
     max_projects_per_account: int = Field(default=3, ge=1)
     max_projects_total: int = Field(default=50, ge=1)
     project_creation_enabled: bool = True
@@ -199,6 +200,7 @@ class Settings(BaseModel):
             space=env.get("GENIFFY_SPACE_ID", defaults.space),
             database_url=env.get("DATABASE_URL", defaults.database_url),
             signup_key=env.get("MEMORA_SIGNUP_KEY", ""),
+            public_signup_enabled=env.get("MEMORA_PUBLIC_SIGNUP_ENABLED", defaults.public_signup_enabled),
             max_projects_per_account=env.get("MEMORA_MAX_PROJECTS_PER_ACCOUNT", defaults.max_projects_per_account),
             max_projects_total=env.get("MEMORA_MAX_PROJECTS_TOTAL", defaults.max_projects_total),
             project_creation_enabled=env.get("MEMORA_PROJECT_CREATION_ENABLED", defaults.project_creation_enabled),
